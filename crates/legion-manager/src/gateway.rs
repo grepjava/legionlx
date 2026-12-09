@@ -2113,8 +2113,8 @@ async fn compose(
 /// The label marking a Config as a saved template: its text a compose file.
 const TEMPLATE_LABEL: &str = "legion.template";
 
-/// The examples in `examples/`, the catalog every console has: the native
-/// recipes (FreeBSD's packages on Legion's base image) and two apps.
+/// The examples in `examples/`, the catalog every console has: Linux
+/// application recipes and templates.
 const EXAMPLES: &[(&str, &str)] = &[
     (
         "counter",

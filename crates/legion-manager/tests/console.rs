@@ -1497,7 +1497,7 @@ async fn the_console_converts_compose_files_and_lists_templates() {
     assert!(
         listed[2]
             .2
-            .starts_with("PostgreSQL 17 from FreeBSD's packages"),
+            .starts_with("PostgreSQL 17 on Linux"),
         "{listed:?}"
     );
     assert_eq!(listed[6].2, "My shop. More.");

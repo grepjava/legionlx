@@ -1066,23 +1066,24 @@ fn a_replicated_volume_carries_on_from_its_copy_when_its_host_is_lost() {
 /// rules are loaded over lives on; every state held is dropped.
 fn cut_off(host: &str, other: &str) -> String {
     format!(
-        "pfctl -si | grep -q 'Status: Enabled' || {{ echo 'pf is not enabled' >&2; exit 1; }}
-pfctl -a legion/labcut -f - << 'RULES'
-pass in quick proto tcp from {host} to any port 22 no state
-pass out quick proto tcp from any port 22 to {host} no state
-block drop quick from {host} to any
-block drop quick from any to {host}
-block drop quick from {other} to any
-block drop quick from any to {other}
+        "nft -f - << 'RULES'
+table inet labcut
+delete table inet labcut
+table inet labcut {{
+    chain input {{
+        type filter hook input priority -150; policy accept;
+        ip saddr {host} tcp dport 22 accept
+        ip saddr {{ {host}, {other} }} drop
+    }}
+    chain output {{
+        type filter hook output priority -150; policy accept;
+        ip daddr {host} tcp sport 22 accept
+        ip daddr {{ {host}, {other} }} drop
+    }}
+}}
 RULES
-rules=$(pfctl -a legion/labcut -sr)
-# pfctl prints the rules in its own form (`block drop quick inet from …`):
-# counted by the addresses they name, the two passes and four blocks.
-[ \"$(echo \"$rules\" | grep -c -e '{host}' -e '{other}')\" -ge 6 ] || {{ echo \"the cut is not loaded: $rules\" >&2; exit 1; }}
-# Every state goes, so no connection made before outlives the cut (killing
-# those of the two addresses alone left the agent's): the ssh this runs over
-# lives on by the rules above, which keep none.
-pfctl -q -F states
+rules=$(nft list table inet labcut)
+echo \"$rules\" | grep -q '{host}' && echo \"$rules\" | grep -q '{other}' || {{ echo \"the cut is not loaded: $rules\" >&2; exit 1; }}
 "
     )
 }
@@ -1245,7 +1246,7 @@ fn a_replicated_volume_fails_over_on_its_own_when_its_node_is_cut_off() {
     );
 
     step("mended: nothing starts again on the node, and its old copy goes");
-    let out = lab.on(&from, "pfctl -a legion/labcut -F rules");
+    let out = lab.on(&from, "nft delete table inet labcut 2>/dev/null || true");
     assert!(
         out.status.success(),
         "mending {from}: {}",

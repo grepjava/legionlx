@@ -8,13 +8,13 @@
 services:
   web:
     image: "${IMAGE:-localhost/examples/nginx:1}"
-    command: [/usr/local/sbin/nginx, -c, /usr/local/etc/nginx/site.conf]
+    command: [/usr/sbin/nginx, -c, /etc/nginx/site.conf]
     ports: ["30081:80"]
     configs:
-      - { source: nginx-conf, target: /usr/local/etc/nginx/site.conf }
+      - { source: nginx-conf, target: /etc/nginx/site.conf }
       - { source: page, target: /srv/www/index.html }
     healthcheck:
-      test: ["CMD", "fetch", "-qo", "/dev/null", "http://127.0.0.1/"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1/"]
       interval: 5s
       retries: 3
     deploy:
@@ -41,4 +41,4 @@ configs:
     content: |
       <!doctype html>
       <title>Legion</title>
-      <h1>Served by nginx on FreeBSD, under Legion</h1>
+      <h1>Served by nginx on Linux, under Legion</h1>

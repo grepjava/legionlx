@@ -3,10 +3,16 @@
 # allowed from the network. When run as a replicated Service, Legion's `mariadb`
 # plugin prepares $MARIADB_DATADIR and writes $MARIADB_DATADIR/my.cnf first.
 set -e
-: "${MARIADB_DATADIR:=${MYSQL_DATADIR:-/var/db/mysql/data}}"
-MARIADBD=/usr/local/libexec/mariadbd
-[ -x "$MARIADBD" ] || MARIADBD=/usr/local/libexec/mysqld
-[ -x "$MARIADBD" ] || MARIADBD=mariadbd
+: "${MARIADB_DATADIR:=${MYSQL_DATADIR:-/var/lib/mysql/data}}"
+if command -v mariadbd >/dev/null 2>&1; then
+	MARIADBD="$(command -v mariadbd)"
+elif [ -x /usr/sbin/mariadbd ]; then
+	MARIADBD=/usr/sbin/mariadbd
+elif command -v mysqld >/dev/null 2>&1; then
+	MARIADBD="$(command -v mysqld)"
+else
+	MARIADBD=/usr/sbin/mysqld
+fi
 
 if [ ! -f "$MARIADB_DATADIR/ibdata1" ]; then
 	password=/run/secrets/mariadb-password
@@ -16,7 +22,7 @@ if [ ! -f "$MARIADB_DATADIR/ibdata1" ]; then
 		exit 1
 	fi
 	pw=$(tr -d '\r\n' <"$password" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g")
-	/usr/local/bin/mariadb-install-db --no-defaults \
+	mariadb-install-db --no-defaults \
 	    --datadir="$MARIADB_DATADIR" \
 	    --auth-root-authentication-method=normal \
 	    --skip-test-db >/dev/null

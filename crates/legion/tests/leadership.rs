@@ -127,9 +127,11 @@ fn a_pod_that_must_not_run_twice_outlives_its_leader_lost() {
     }
     let (task, jid) = guard(&lab, &lab.server()).unwrap();
     let jailed = |lab: &Lab| {
-        lab.ssh(&lab.vms[0], &format!("jls -j {jid} jid"))
-            .status
-            .success()
+        let out = lab.ssh(
+            &lab.vms[0],
+            &format!("crun --root /var/db/legion-lab/containers/crun state {jid} 2>/dev/null"),
+        );
+        out.status.success() && text(&out.stdout).contains("\"running\"")
     };
     assert!(jailed(&lab), "the guard's jail {jid} on n2");
 

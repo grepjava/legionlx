@@ -12,7 +12,7 @@
 //!
 //! Every node gets the throwaway pool [`POOL`] for images, containers
 //! and volumes. The test's own `legion` is copied to the machines. Remove the lab
-//! directory afterwards with `chflags -R 0` and `rm -rf`.
+//! directory afterwards with `rm -rf`.
 
 #![allow(dead_code)]
 
@@ -397,9 +397,9 @@ impl Lab {
             Role::Worker => format!("--advertise {}", vm.addr),
         };
         format!(
-            "daemon -o /var/log/legion-lab.log {REMOTE} daemon --node-name n{n} \
+            "setsid {REMOTE} daemon --node-name n{n} \
                  --data-dir /var/db/legion-lab --run-dir /var/run/legion-lab \
-                 {daemon} {flags} </dev/null >/dev/null 2>&1",
+                 {daemon} {flags} </dev/null >>/var/log/legion-lab.log 2>&1 &",
             n = i + 2,
             flags = self.flags,
         )
@@ -435,7 +435,7 @@ impl Lab {
              {clean}
              set -e
              {setup}
-             daemon -o /var/log/legion-lab.log {REMOTE} daemon --node-name n{n}                  --data-dir {VM_DATA} --run-dir {VM_RUN}                  --listen {addr} --advertise {addr} {flags} {extra} </dev/null >/dev/null 2>&1
+             setsid {REMOTE} daemon --node-name n{n} --data-dir {VM_DATA} --run-dir {VM_RUN} --listen {addr} --advertise {addr} {flags} {extra} </dev/null >>/var/log/legion-lab.log 2>&1 &
 ",
             clean = clean(VM_DATA, VM_RUN),
             setup = self.setup,
@@ -573,7 +573,7 @@ impl Lab {
             for (i, vm) in self.vms.iter().enumerate() {
                 let out = self.ssh(
                     vm,
-                    "ps -axo pid,stat,etime,wchan,command | grep -E 'legion|zfs|zpool|wg|ifconfig' \
+                    "ps -axo pid,stat,etime,wchan,command | grep -E 'legion|zfs|zpool|wg|ip' \
                      | grep -v grep; tail -40 /var/log/legion-lab.log",
                 );
                 eprintln!("=== n{}\n{}{}", i + 2, text(&out.stdout), text(&out.stderr));

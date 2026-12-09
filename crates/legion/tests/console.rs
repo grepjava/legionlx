@@ -1692,7 +1692,7 @@ fn the_console_builds_an_example() {
     let base = common::local::Local::new(&c.lab, &[]);
     base.build_dir(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/base"),
-        "examples/base:15.1",
+        "examples/base:latest",
         &c.lab.dir.join("base.json"),
     );
     c.page(&mut e, "/k/Service/shop/web");
@@ -1725,7 +1725,7 @@ fn the_console_builds_an_example() {
         .unwrap()
         .to_owned();
     e.until("the builder's output in the log as it builds", 600, |b| {
-        b.text().contains("pkg install") || b.text().contains("STEP") || b.text().contains("RUN")
+        b.text().contains("apt-get") || b.text().contains("STEP") || b.text().contains("RUN")
     });
     wait("the build to end", 1800, || {
         let s = c.get("build", "shop", &build)["status"].clone();
@@ -1762,7 +1762,7 @@ fn the_console_builds_an_example() {
         .expect("legion local images");
     let images = common::text(&images.stdout);
     assert!(!images.contains("legion-build/"), "{images}");
-    assert!(images.contains("examples/base:15.1"), "{images}");
+    assert!(images.contains("examples/base:latest"), "{images}");
     wait(
         "web rolled out to the image built, both tasks ready",
         600,

@@ -3,9 +3,14 @@
 # allowed from the network. When run as a replicated Service, Legion's `mysql`
 # plugin prepares $MYSQL_DATADIR and writes $MYSQL_DATADIR/my.cnf first.
 set -e
-: "${MYSQL_DATADIR:=/var/db/mysql/data}"
-MYSQLD=/usr/local/libexec/mysqld
-[ -x "$MYSQLD" ] || MYSQLD=mysqld
+: "${MYSQL_DATADIR:=/var/lib/mysql/data}"
+if command -v mysqld >/dev/null 2>&1; then
+	MYSQLD="$(command -v mysqld)"
+elif [ -x /usr/sbin/mysqld ]; then
+	MYSQLD=/usr/sbin/mysqld
+else
+	MYSQLD=/usr/local/libexec/mysqld
+fi
 
 if [ ! -f "$MYSQL_DATADIR/mysql.ibd" ]; then
 	password=/run/secrets/mysql-password

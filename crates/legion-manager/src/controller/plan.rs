@@ -2016,7 +2016,7 @@ fn eligible(
         return Err("taints");
     }
     if n.status.platform.no_limits && s.spec.pod.limited() {
-        return Err("no limits (kern.racct.enable)");
+        return Err("no limits (cgroups v2)");
     }
     if s.spec.replication.is_some() && !replication::reads(n) {
         return Err("its agent is too old to replicate a database (protocol 4)");

@@ -1,10 +1,13 @@
-# nginx from FreeBSD's packages, on Legion's native base.
+# nginx on Legion's Linux base image.
 #
-#   legion build -t examples/base:15.1 examples/base
+#   legion build -t examples/base:latest examples/base
 #   legion build -t examples/nginx:1 examples/static-site
-ARG BASE=localhost/examples/base:15.1
+ARG BASE=localhost/examples/base:latest
 FROM ${BASE}
-RUN env ASSUME_ALWAYS_YES=yes pkg install -y nginx >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/* \
- && mkdir -p /var/tmp/nginx /srv/www \
- && /usr/local/sbin/nginx -v
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nginx \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /var/lib/nginx /srv/www \
+ && /usr/sbin/nginx -v
+EXPOSE 80
+CMD ["/usr/sbin/nginx", "-g", "daemon off;"]

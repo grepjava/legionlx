@@ -1,12 +1,14 @@
-# Redis from FreeBSD's packages, on Legion's native base.
+# Redis on Legion's Linux base image.
 #
-#   legion build -t examples/base:15.1 examples/base
+#   legion build -t examples/base:latest examples/base
 #   legion build -t examples/redis:1 examples/redis
-ARG BASE=localhost/examples/base:15.1
+ARG BASE=localhost/examples/base:latest
 FROM ${BASE}
-RUN env ASSUME_ALWAYS_YES=yes pkg install -y redis >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/* \
- && /usr/local/bin/redis-server --version
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      redis-server redis-tools \
+ && rm -rf /var/lib/apt/lists/* \
+ && /usr/bin/redis-server --version
 COPY start.sh /usr/local/libexec/legion-redis
 USER redis
 ENV REDIS_DATADIR=/data

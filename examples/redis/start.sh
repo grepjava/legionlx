@@ -3,15 +3,12 @@
 # $REDIS_DATADIR/redis.conf (including legion-replication.conf) first.
 set -e
 : "${REDIS_DATADIR:=${VALKEY_DATADIR:-/data}}"
-SERVER=/usr/local/bin/redis-server
-if [ ! -x "$SERVER" ]; then
-	if [ -x /usr/local/bin/valkey-server ]; then
-		SERVER=/usr/local/bin/valkey-server
-	elif command -v redis-server >/dev/null 2>&1; then
-		SERVER=redis-server
-	else
-		SERVER=valkey-server
-	fi
+if command -v redis-server >/dev/null 2>&1; then
+	SERVER="$(command -v redis-server)"
+elif command -v valkey-server >/dev/null 2>&1; then
+	SERVER="$(command -v valkey-server)"
+else
+	SERVER=/usr/bin/redis-server
 fi
 
 if [ -f "$REDIS_DATADIR/redis.conf" ]; then

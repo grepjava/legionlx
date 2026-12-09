@@ -1,6 +1,6 @@
-# Redis from FreeBSD's packages: one server, its data on a Volume
-# (append-only, so it outlives the task), found by the other services of
-# its namespace as `redis`, port 6379.
+# Redis on Linux: one server, its data on a Volume (append-only, so it
+# outlives the task), found by the other services of its namespace as `redis`,
+# port 6379.
 #
 #   legion stack deploy cache -c examples/redis/compose.yaml
 #
@@ -10,12 +10,12 @@ services:
   redis:
     image: "${IMAGE:-localhost/examples/redis:1}"
     command:
-      [/usr/local/bin/redis-server, --dir, /data, --appendonly, "yes",
+      [/usr/bin/redis-server, --dir, /data, --appendonly, "yes",
        --protected-mode, "no"]
     ports: ["6379"]
     volumes: ["data:/data"]
     healthcheck:
-      test: ["CMD", "/usr/local/bin/redis-cli", "ping"]
+      test: ["CMD", "/usr/bin/redis-cli", "ping"]
       interval: 5s
       retries: 3
     deploy:
@@ -27,7 +27,7 @@ services:
           - name: own
             image: "${IMAGE:-localhost/examples/redis:1}"
             user: root
-            command: [/usr/sbin/chown, redis:redis, /data]
+            command: [/bin/chown, redis:redis, /data]
             volumeMounts: [{ name: data, path: /data }]
 volumes:
   data:

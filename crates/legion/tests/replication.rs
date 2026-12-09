@@ -280,16 +280,22 @@ impl Drop for Minio<'_> {
 
 fn cut_off(host: &str, other: &str) -> String {
     format!(
-        "pfctl -si | grep -q 'Status: Enabled' || {{ echo 'pf is not enabled' >&2; exit 1; }}
-pfctl -a legion/labcut -f - << 'RULES'
-pass in quick proto tcp from {host} to any port 22 no state
-pass out quick proto tcp from any port 22 to {host} no state
-block drop quick from {host} to any
-block drop quick from any to {host}
-block drop quick from {other} to any
-block drop quick from any to {other}
+        "nft -f - << 'RULES'
+table inet labcut
+delete table inet labcut
+table inet labcut {{
+    chain input {{
+        type filter hook input priority -150; policy accept;
+        ip saddr {host} tcp dport 22 accept
+        ip saddr {{ {host}, {other} }} drop
+    }}
+    chain output {{
+        type filter hook output priority -150; policy accept;
+        ip daddr {host} tcp sport 22 accept
+        ip daddr {{ {host}, {other} }} drop
+    }}
+}}
 RULES
-pfctl -q -F states
 "
     )
 }
@@ -436,7 +442,7 @@ spec:
     assert_eq!(lab.rows_on(1), Some(501));
 
     step("mended: the old primary comes back as a replica of the new one");
-    let out = lab.on(&from, "pfctl -a legion/labcut -F rules");
+    let out = lab.on(&from, "nft delete table inet labcut 2>/dev/null || true");
     assert!(
         out.status.success(),
         "mending {from}: {}",

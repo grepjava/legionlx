@@ -133,7 +133,14 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         let Some(name) = &r.config.plugin else {
             return Ok(None);
         };
-        let dir = &self.ctx.replication_dir;
+        let mut dir = self.ctx.replication_dir.as_path();
+        let distro_dir = std::path::Path::new("/usr/libexec/legion/replication");
+        if !dir.join(name).is_file()
+            && dir == std::path::Path::new(legion_api::replication::PLUGIN_DIR)
+            && distro_dir.join(name).is_file()
+        {
+            dir = distro_dir;
+        }
         if !dir.join(name).is_file() {
             return Err(Abort::Failed(format!(
                 "replication plugin {name} is not on this node ({})",

@@ -1,11 +1,11 @@
 //! A pod on network storage (DESIGN.md §6.7), through the real daemon and
-//! CLI on FreeBSD as root, so ignored by default. A service writes a line
+//! CLI on Linux as root, so ignored by default. A service writes a line
 //! to an NFS volume and to an iSCSI volume each time it starts; scaled to
 //! nothing, the node lets go of the LUN; scaled up again, both lines are
 //! still there.
 //!
-//! It needs an NFSv3 export on this host and an iSCSI target with UFS on
-//! LUN 0 (iscsid running), which it only mounts:
+//! It needs an NFS export on this host and an iSCSI target with ext4 on
+//! LUN 0 (`iscsid` running), which it only mounts:
 //!
 //! ```sh
 //! sudo LEGION_STORAGE_LAB=/var/tmp/lstorage LEGION_STORAGE_ZFS_ROOT=lexit/legion \
@@ -14,8 +14,7 @@
 //!     target/debug/deps/storage-<hash> --ignored --nocapture
 //! ```
 //!
-//! The lab directory is wiped first; remove it afterwards with
-//! `chflags -R 0` and `rm -rf`.
+//! The lab directory is wiped first; remove it afterwards with `rm -rf`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -23,12 +22,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-// For the pf teardown its other lab tests share.
+// For the nftables teardown its other lab tests share.
 mod common;
 
 const LEGION: &str = env!("CARGO_BIN_EXE_legion");
 const SERVER: &str = "127.0.0.1:7481";
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 
 struct Daemon(Option<Child>);
 
@@ -140,7 +139,7 @@ spec: {{ security: {{ allow: [nfsVolumes, iscsiVolumes] }} }}
 apiVersion: legion/v1
 kind: Volume
 metadata: {{ name: files, namespace: shop }}
-spec: {{ driver: nfs, nfs: {{ server: "{server}", path: "{path}", options: [nfsv3] }} }}
+spec: {{ driver: nfs, nfs: {{ server: "{server}", path: "{path}", options: [vers=3] }} }}
 ---
 apiVersion: legion/v1
 kind: Volume
@@ -168,22 +167,27 @@ spec:
 }
 
 #[test]
-#[ignore = "needs root, ZFS, an NFS export and an iSCSI target on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS, an NFS export and an iSCSI target on Linux; see the module docs"]
 fn pod_on_network_storage() {
     let lab = PathBuf::from(env("LEGION_STORAGE_LAB"));
     let zfs_root = env("LEGION_STORAGE_ZFS_ROOT");
     let nfs = env("LEGION_STORAGE_NFS");
     let iscsi = env("LEGION_STORAGE_ISCSI");
     let (portal, target) = iscsi.split_once(' ').expect("portal target");
-    assert!(
-        !sh("jls path")
-            .lines()
-            .any(|p| p.starts_with(&*lab.to_string_lossy())),
-        "jails from an earlier run still run under {}",
-        lab.display()
-    );
+    let crun_root = lab.join("data/containers/crun");
+    if crun_root.exists() {
+        let running_c = sh(&format!(
+            "crun --root {} list -q 2>/dev/null",
+            crun_root.display()
+        ));
+        assert!(
+            running_c.trim().is_empty(),
+            "containers from an earlier run still run under {}: {running_c}",
+            lab.display()
+        );
+    }
     if lab.exists() {
-        sh(&format!("chflags -R 0 {0} && rm -rf {0}", lab.display()));
+        sh(&format!("rm -rf {}", lab.display()));
     }
     std::fs::create_dir_all(&lab).unwrap();
     // The export is on this host: its lines are read where it is.
@@ -220,7 +224,7 @@ fn pod_on_network_storage() {
             .unwrap_or_default()
             .to_owned()
     };
-    let logged_in = || sh("iscsictl -L").contains(target);
+    let logged_in = || sh("iscsiadm -m session 2>/dev/null").contains(target);
 
     // The first run pulls the image.
     apply(1);
@@ -241,7 +245,7 @@ fn pod_on_network_storage() {
     wait("the node to let go of the LUN", 120, || {
         running(&lab) == 0 && held_by().is_empty() && !logged_in()
     });
-    assert!(!sh("mount -p").contains(&*lun_mount.to_string_lossy()));
+    assert!(!sh("findmnt -rn -o TARGET").contains(&*lun_mount.to_string_lossy()));
 
     // Back: a new pod finds what the first wrote, on both.
     apply(1);
@@ -264,7 +268,7 @@ fn pod_on_network_storage() {
     );
     // What the daemon keeps for the pods it leaves running goes with the test.
     let tidy = format!(
-        "for i in legion0 wg0; do ifconfig $i destroy; done\n{}",
+        "for i in legion0 wg0; do ip link del $i 2>/dev/null || true; done\n{}",
         common::PF_TIDY
     );
     let _ = Command::new("sh").args(["-c", &tidy]).output();
@@ -280,7 +284,7 @@ spec: {{ security: {{ allow: [nfsVolumes, iscsiVolumes] }} }}
 apiVersion: legion/v1
 kind: Volume
 metadata: {{ name: pfiles, namespace: shop }}
-spec: {{ driver: nfs, size: 64Mi, nfs: {{ node: "{node}", options: [nfsv3] }} }}
+spec: {{ driver: nfs, size: 64Mi, nfs: {{ node: "{node}", options: [vers=3] }} }}
 ---
 apiVersion: legion/v1
 kind: Volume
@@ -308,27 +312,31 @@ spec:
 }
 
 /// Storage the node provides itself (DESIGN.md §6.7): an NFS Volume it
-/// makes and shares (nfsd and mountd running), and an iSCSI LUN it makes,
-/// formats and adds to the targets ctld includes (`LEGION_STORAGE_TARGETS`,
-/// the file the lab's UCL `/etc/ctl.conf` includes, on portal group pg0 at
-/// 127.0.0.1, iscsid running). A service writes to both, scaled to nothing
-/// and back; deleted, they are no longer exported, their data kept, then
-/// destroyed by the test.
+/// makes and shares (`nfs-server` running), and an iSCSI LUN it makes,
+/// formats and exports via LIO (`targetcli`) on `127.0.0.1` (`iscsid`
+/// running). A service writes to both, scaled to nothing and back;
+/// deleted, they are no longer exported, their data kept, then destroyed
+/// by the test.
 #[test]
-#[ignore = "needs root, ZFS, nfsd, ctld including a targets file, and iscsid on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS, nfs-server, targetcli (LIO), and iscsid on Linux; see the module docs"]
 fn pod_on_storage_its_node_provides() {
     let lab = PathBuf::from(env("LEGION_STORAGE_LAB")).join("provided");
     let zfs_root = env("LEGION_STORAGE_ZFS_ROOT");
     let targets = env("LEGION_STORAGE_TARGETS");
-    assert!(
-        !sh("jls path")
-            .lines()
-            .any(|p| p.starts_with(&*lab.to_string_lossy())),
-        "jails from an earlier run still run under {}",
-        lab.display()
-    );
+    let crun_root = lab.join("data/containers/crun");
+    if crun_root.exists() {
+        let running_c = sh(&format!(
+            "crun --root {} list -q 2>/dev/null",
+            crun_root.display()
+        ));
+        assert!(
+            running_c.trim().is_empty(),
+            "containers from an earlier run still run under {}: {running_c}",
+            lab.display()
+        );
+    }
     if lab.exists() {
-        sh(&format!("chflags -R 0 {0} && rm -rf {0}", lab.display()));
+        sh(&format!("rm -rf {}", lab.display()));
     }
     std::fs::create_dir_all(&lab).unwrap();
     let exports = format!("{zfs_root}/exports");
@@ -375,7 +383,7 @@ fn pod_on_storage_its_node_provides() {
     };
     let export = |name: &str| get(&lab, "volume", name)["status"]["export"].clone();
     let target = "iqn.2026-11.invalid.legion:shop.plun";
-    let logged_in = || sh("iscsictl -L").contains(target);
+    let logged_in = || sh("iscsiadm -m session 2>/dev/null").contains(target);
 
     apply(1);
     wait("both exported", 120, || {
@@ -388,13 +396,13 @@ fn pod_on_storage_its_node_provides() {
         "zfs get -H -o value sharenfs {exports}/shop/pfiles"
     ));
     assert!(
-        shared.contains("-maproot=root") && shared.contains("127.0.0.1"),
+        shared.contains("no_root_squash") && shared.contains("127.0.0.1"),
         "{shared}"
     );
     assert!(std::fs::read_to_string(&targets).unwrap().contains(target));
     assert!(
-        sh("ctladm portlist").contains(target),
-        "ctld reloaded with the target"
+        sh("targetcli ls /iscsi 2>/dev/null").contains(target),
+        "LIO target created"
     );
 
     // The first run pulls the image.
@@ -435,7 +443,7 @@ fn pod_on_storage_its_node_provides() {
         ))
         .trim()
             == "off"
-            && !sh("ctladm portlist").contains(target)
+            && !sh("targetcli ls /iscsi 2>/dev/null").contains(target)
     });
     assert!(!std::fs::read_to_string(&targets).unwrap().contains(target));
     assert_eq!(lines(&on_nfs, &run), 2, "the data stays");
@@ -448,7 +456,7 @@ fn pod_on_storage_its_node_provides() {
     );
     sh(&format!("zfs destroy -r {exports}"));
     let tidy = format!(
-        "for i in legion0 wg0; do ifconfig $i destroy; done\n{}",
+        "for i in legion0 wg0; do ip link del $i 2>/dev/null || true; done\n{}",
         common::PF_TIDY
     );
     let _ = Command::new("sh").args(["-c", &tidy]).output();

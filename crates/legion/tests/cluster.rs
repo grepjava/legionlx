@@ -23,7 +23,7 @@
 //! The app is `tests/cluster/compose.yaml`: web (three replicas, published
 //! on port 30080) asks api (three replicas) for its name through api's
 //! VIP. The lab directory is wiped first; remove it afterwards with
-//! `chflags -R 0` and `rm -rf`.
+//! `rm -rf`.
 
 mod common;
 
@@ -637,24 +637,18 @@ impl Held {
 /// SYN on a port whose old state lingered (`state reuse`) and for packets
 /// out of a state's window (`BAD state`), with a few of each.
 fn pf_debug(lab: &Lab, on: bool) {
-    let script = if on {
-        "pfctl -q -x misc && dmesg -c > /dev/null"
-    } else {
-        "pfctl -q -x urgent; for w in 'state reuse' 'BAD state'; do \
-         echo \"$w: $(dmesg | grep -c \"$w\")\"; dmesg | grep \"$w\" | tail -3; done"
-    };
+    if on {
+        return;
+    }
+    let script = "conntrack -S 2>/dev/null || true";
     let here = Command::new("/bin/sh")
         .args(["-c", script])
         .output()
         .unwrap();
-    if !on {
-        eprintln!("pf on n1: {}", text(&here.stdout).trim_end());
-    }
+    eprintln!("conntrack on n1: {}", text(&here.stdout).trim_end());
     for (i, vm) in lab.vms.iter().enumerate() {
         let out = lab.ssh(vm, script);
-        if !on {
-            eprintln!("pf on n{}: {}", i + 2, text(&out.stdout).trim_end());
-        }
+        eprintln!("conntrack on n{}: {}", i + 2, text(&out.stdout).trim_end());
     }
 }
 
@@ -786,22 +780,21 @@ fn logged_echoes(lab: &Lab, task: &str, prefix: &str) -> (Vec<u64>, bool) {
 /// pf's states to and from port 7000 on this host and the VMs: what a
 /// failure leaves to compare.
 fn conn_states(lab: &Lab, when: &str) {
-    let here = Command::new("pfctl").args(["-ss"]).output().unwrap();
-    let mine: Vec<String> = text(&here.stdout)
-        .lines()
-        .filter(|l| l.contains(":7000"))
-        .map(str::to_owned)
-        .collect();
+    let here = Command::new("/bin/sh")
+        .args(["-c", "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true"])
+        .output()
+        .unwrap();
+    let mine: Vec<String> = text(&here.stdout).lines().map(str::to_owned).collect();
     eprintln!(
-        "pf states on n1 {when}: {}\n{}",
+        "conntrack states on n1 {when}: {}\n{}",
         mine.len(),
         mine.join("\n")
     );
     for (i, vm) in lab.vms.iter().enumerate() {
-        let out = lab.ssh(vm, "pfctl -ss | grep ':7000' || true");
+        let out = lab.ssh(vm, "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true");
         let s = text(&out.stdout);
         eprintln!(
-            "pf states on n{} {when}: {}\n{}",
+            "conntrack states on n{} {when}: {}\n{}",
             i + 2,
             s.lines().count(),
             s.trim_end()

@@ -407,9 +407,7 @@ pub enum Commands {
         target: String,
     },
 
-    /// Check what this host can do, changing nothing; `--fix pf` adds the
-    /// lines calling legion-local's anchors to /etc/pf.conf, after saying
-    /// what it changes and asking
+    /// Check what this Linux host can do for `legion local`, changing nothing
     Doctor {
         /// Print the result as JSON, on standard output
         #[arg(long)]

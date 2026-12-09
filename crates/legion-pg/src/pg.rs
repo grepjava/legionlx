@@ -147,6 +147,67 @@ pub fn shown_lines(program: &str, pending: &mut String, more: &str) -> Vec<Strin
         .collect()
 }
 
+/// Resolves a PostgreSQL binary on `PATH`, falling back to Debian/Ubuntu's
+/// `/usr/lib/postgresql/<major>/bin/<program>` (highest version first).
+fn resolve_pg_program(program: &str) -> PathBuf {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.to_path_buf();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(program);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/usr/lib/postgresql") {
+        let mut versions: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let ver: u32 = e.file_name().to_str()?.parse().ok()?;
+                let cand = e.path().join("bin").join(program);
+                cand.is_file().then_some((ver, cand))
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, cand)) = versions.into_iter().next() {
+            return cand;
+        }
+    }
+    PathBuf::from(program)
+}
+
+/// Reads process command lines from Linux `/proc/*/cmdline` as a fallback when
+/// `ps` is absent (e.g., minimal or BusyBox/Alpine containers).
+fn proc_cmdlines() -> String {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) {
+            let line: String = bytes
+                .split(|&b| b == 0)
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| String::from_utf8_lossy(seg).into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !line.is_empty() {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn run_system(
     program: &str,
     args: &[String],
@@ -157,7 +218,7 @@ fn run_system(
 ) -> R<Output> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(resolve_pg_program(program));
     cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -1544,12 +1605,12 @@ impl<H: Host> Pg<'_, H> {
     fn recovering_status(&mut self) -> R<Status> {
         let ctrl = self.controldata().ok();
         let cur = ctrl.as_ref().and_then(|c| {
-            let out = self
+            let from_ps = self
                 .run("ps", &["-ax".into(), "-o".into(), "args=".into()], &[], None)
-                .ok()?;
-            out.ok
-                .then(|| parse_recovering_wal(&out.stdout, c.wal_segment_size))
-                .flatten()
+                .ok()
+                .filter(|out| out.ok)
+                .and_then(|out| parse_recovering_wal(&out.stdout, c.wal_segment_size));
+            from_ps.or_else(|| parse_recovering_wal(&proc_cmdlines(), c.wal_segment_size))
         });
         let restoring = self.replaying();
         let role = if restoring {

@@ -1,6 +1,6 @@
-# MariaDB 11.4 LTS from FreeBSD's packages: one server, its data on a Volume,
-# root's password from a Secret made of MARIADB_PASSWORD. Other services of
-# its namespace reach it as `mariadb`, port 3306.
+# MariaDB 11.4 LTS on Linux: one server, its data on a Volume, root's password
+# from a Secret made of MARIADB_PASSWORD. Other services of its namespace reach
+# it as `mariadb`, port 3306.
 #
 #   MARIADB_PASSWORD=... legion stack deploy db -n data \
 #       -c examples/mariadb/compose.yaml
@@ -11,11 +11,11 @@ services:
   mariadb:
     image: "${IMAGE:-localhost/examples/mariadb:11.4}"
     ports: ["3306"]
-    volumes: ["data:/var/db/mysql"]
+    volumes: ["data:/var/lib/mysql"]
     secrets:
       - { source: mariadb-password, target: /run/secrets/mariadb-password }
     healthcheck:
-      test: ["CMD", "/usr/local/bin/mariadb-admin", "ping", "-h", "127.0.0.1", "--silent"]
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "--silent"]
       interval: 5s
       retries: 5
     stop_grace_period: 30s
@@ -28,8 +28,8 @@ services:
             user: root
             command:
               [/usr/bin/install, -d, -o, mysql, -g, mysql, -m, "700",
-               /var/db/mysql/data]
-            volumeMounts: [{ name: data, path: /var/db/mysql }]
+               /var/lib/mysql/data]
+            volumeMounts: [{ name: data, path: /var/lib/mysql }]
 volumes:
   data:
     x-legion: { size: 4Gi }

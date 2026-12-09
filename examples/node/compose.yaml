@@ -1,21 +1,22 @@
-# Node.js from FreeBSD's packages: two tasks of a small HTTP server, its
-# code from a Config, published on port 30083 of every node. Your own app
-# is an image built FROM examples/node:24 with its code copied in (see the
-# Containerfile), and a command of its own instead of this one.
+# Node.js on Linux: two tasks of a small HTTP server, its code from a Config,
+# published on port 30083 of every node. Your own app is an image built FROM
+# examples/node:22 (or node:22-slim) with its code copied in.
 #
 #   legion stack deploy hello-node -c examples/node/compose.yaml
 #
-# IMAGE is where the image is: `localhost/examples/node:24` once loaded
-# with `legion image load`, or a registry's reference.
+# IMAGE is where the image is: `localhost/examples/node:22` once loaded
+# with `legion image load`, or `node:22-slim` directly from Docker Hub.
 services:
   web:
-    image: "${IMAGE:-localhost/examples/node:24}"
+    image: "${IMAGE:-localhost/examples/node:22}"
     command: [/usr/local/bin/node, /app/server.js]
     ports: ["30083:8080"]
     configs:
       - { source: server, target: /app/server.js }
     healthcheck:
-      test: ["CMD", "fetch", "-qo", "/dev/null", "http://127.0.0.1:8080/"]
+      test:
+        ["CMD", "/usr/local/bin/node", "-e",
+         "fetch('http://127.0.0.1:8080/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
       retries: 3
     deploy:

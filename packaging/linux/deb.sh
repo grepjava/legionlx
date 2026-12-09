@@ -43,7 +43,12 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ -z "$BIN" ]; then
-    cargo build --manifest-path "$ROOT/Cargo.toml" --release --bin legion
+    cargo build --manifest-path "$ROOT/Cargo.toml" --release \
+        --bin legion \
+        --bin legion-replication-postgres \
+        --bin legion-replication-mysql \
+        --bin legion-replication-mariadb \
+        --bin legion-replication-redis
     BIN="$ROOT/target/release/legion"
 fi
 
@@ -51,6 +56,8 @@ if [ ! -x "$BIN" ]; then
     echo "binary not found or not executable: $BIN" >&2
     exit 1
 fi
+
+BIN_DIR="$(dirname "$BIN")"
 
 if [ -n "$STAGE_ONLY" ]; then
     STAGE="$STAGE_ONLY"
@@ -64,6 +71,7 @@ fi
 mkdir -p \
     "$STAGE/DEBIAN" \
     "$STAGE/usr/bin" \
+    "$STAGE/usr/libexec/legion/replication" \
     "$STAGE/lib/systemd/system" \
     "$STAGE/etc/default" \
     "$STAGE/usr/lib/sysctl.d" \
@@ -74,6 +82,13 @@ mkdir -p \
     "$STAGE/var/lib/legion"
 
 install -m 0755 "$BIN" "$STAGE/usr/bin/legion"
+for plugin in postgres mysql mariadb redis; do
+    pbin="$BIN_DIR/legion-replication-$plugin"
+    if [ -x "$pbin" ]; then
+        install -m 0755 "$pbin" "$STAGE/usr/libexec/legion/replication/$plugin"
+    fi
+done
+
 sed 's|/usr/local/bin/legion|/usr/bin/legion|g' \
     "$ROOT/packaging/linux/legion.service" > "$STAGE/lib/systemd/system/legion.service"
 chmod 0644 "$STAGE/lib/systemd/system/legion.service"

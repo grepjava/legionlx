@@ -1,11 +1,11 @@
-# Redis from FreeBSD's packages, for both of the counter's services: the
-# server, and redis-cli for the web tier, which answers through inetd. It
-# is built on FreeBSD's notoolchain image rather than Legion's native base
-# (examples/base), as inetd is in the base system's tools and not in the
-# runtime image. Build it with Legion:
+# Redis and Python 3 on Debian slim, for both services of the hit counter:
+# redis-server for persistence and a tiny Python HTTP server calling redis-cli.
 #
 #   legion build -t examples/counter:1 examples/counter
-FROM docker.io/freebsd/freebsd-notoolchain:15.1
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y redis >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      redis-server redis-tools python3 \
+ && rm -rf /var/lib/apt/lists/*
+EXPOSE 8080
+CMD ["/usr/bin/redis-server", "--protected-mode", "no"]

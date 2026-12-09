@@ -1,9 +1,9 @@
 //! The phase 1 exit test (PHASE.md): a multi-service app with probes and
 //! volumes runs on one node and comes back from failures. It drives the
-//! real daemon and CLI on FreeBSD as root, so it is ignored by default:
+//! real daemon and CLI on Linux as root, so it is ignored by default:
 //!
 //! ```sh
-//! kldload -n zfs; truncate -s 1g /var/tmp/lexit.img
+//! modprobe zfs; truncate -s 1g /var/tmp/lexit.img
 //! zpool create -m /var/tmp/lexit-pool lexit /var/tmp/lexit.img
 //! sudo LEGION_EXIT_LAB=/var/tmp/lexit LEGION_EXIT_ZFS_ROOT=lexit/legion \
 //!     target/debug/deps/exit-<hash> --ignored --nocapture
@@ -13,7 +13,7 @@
 //! The app is `tests/exit/app.yaml`: web (two replicas) counts requests in
 //! db, whose data is on a ZFS volume, and in cache, whose data is on a
 //! tmpfs volume. The lab directory is wiped first; remove it afterwards
-//! with `chflags -R 0` and `rm -rf`.
+//! with `rm -rf`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-// For the pf teardown its other lab tests share.
+// For the nftables teardown its other lab tests share.
 mod common;
 
 const LEGION: &str = env!("CARGO_BIN_EXE_legion");
@@ -85,9 +85,9 @@ impl Lab {
         }
     }
 
-    /// The containers' records: (id, name, jail).
+    /// The containers' records: (id, name, cgroup).
     fn records(&self) -> Vec<(String, String, String)> {
-        let Ok(dirs) = std::fs::read_dir(self.dir.join("data/jails")) else {
+        let Ok(dirs) = std::fs::read_dir(self.dir.join("data/containers")) else {
             return Vec::new();
         };
         dirs.filter_map(|d| {
@@ -95,34 +95,44 @@ impl Lab {
                 serde_json::from_slice(&std::fs::read(d.ok()?.path().join("record.json")).ok()?)
                     .ok()?;
             let s = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
-            Some((s("id"), s("name"), s("jail")))
+            Some((s("id"), s("name"), s("cgroup")))
         })
         .collect()
     }
 
-    fn jail_record(&self, name: &str) -> (String, String) {
-        let (id, _, jail) = self
+    fn container_record(&self, name: &str) -> (String, String) {
+        let (id, _, cgroup) = self
             .records()
             .into_iter()
             .find(|(_, n, _)| n == name)
             .unwrap_or_else(|| panic!("no container {name}"));
-        (id, jail)
+        (id, cgroup)
     }
 
     fn container_id(&self, name: &str) -> String {
-        self.jail_record(name).0
+        self.container_record(name).0
+    }
+
+    fn crun_root(&self) -> PathBuf {
+        self.dir.join("data/containers/crun")
     }
 
     /// The container's processes die at once, as in a crash.
     fn kill_container(&self, name: &str) {
-        let jid = sh(&format!("jls -j {} jid", self.jail_record(name).1));
-        sh(&format!("pkill -KILL -j {}", jid.trim()));
+        let id = self.container_id(name);
+        sh(&format!(
+            "crun --root {} kill --all {id} KILL",
+            self.crun_root().display()
+        ));
     }
 
-    /// One process in the container dies.
-    fn kill_process(&self, name: &str, process: &str) {
-        let jid = sh(&format!("jls -j {} jid", self.jail_record(name).1));
-        sh(&format!("pkill -j {} {process}", jid.trim()));
+    /// The main process in the container dies.
+    fn kill_process(&self, name: &str) {
+        let id = self.container_id(name);
+        sh(&format!(
+            "crun --root {} kill {id} KILL",
+            self.crun_root().display()
+        ));
     }
 
     fn no_containers(&self) -> bool {
@@ -247,8 +257,6 @@ fn get_at(addr: &str, path: &str) -> Option<(u16, String)> {
 fn get_host(addr: &str, host: &str, path: &str) -> Option<(u16, String)> {
     let addr: SocketAddr = addr.parse().ok()?;
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
-    // Room for a SYN of the server's own sent again (pf drops one that
-    // lands on a port whose old state lingers) on top of its answer.
     s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
     let host = if host.is_empty() {
         String::new()
@@ -284,37 +292,30 @@ fn sh(cmd: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD; set LEGION_EXIT_LAB and LEGION_EXIT_ZFS_ROOT"]
+#[ignore = "needs root and ZFS on Linux; set LEGION_EXIT_LAB and LEGION_EXIT_ZFS_ROOT"]
 fn app_survives_failures() {
     let dir = PathBuf::from(std::env::var("LEGION_EXIT_LAB").expect("set LEGION_EXIT_LAB"));
     let zfs_root = std::env::var("LEGION_EXIT_ZFS_ROOT").expect("set LEGION_EXIT_ZFS_ROOT");
-    // A failed run leaves its pods running; wiping the lab under them
-    // would orphan them.
-    let jails = sh("jls path");
-    assert!(
-        !jails
-            .lines()
-            .any(|p| p.starts_with(&*dir.to_string_lossy())),
-        "jails from an earlier run still run under {}: remove them first",
-        dir.display()
-    );
     let mut lab = Lab {
         dir,
         zfs_root,
         daemon: None,
     };
-    // Pod jails are on /var/empty: found by their ids.
-    for (id, _, _) in lab.records() {
+    // A failed run leaves its containers running; wiping the lab under them
+    // would orphan them.
+    if lab.crun_root().exists() {
+        let running_c = sh(&format!(
+            "crun --root {} list -q 2>/dev/null",
+            lab.crun_root().display()
+        ));
         assert!(
-            !sh("jls name").lines().any(|j| j == id),
-            "pod jail {id} from an earlier run still runs: remove it first"
+            running_c.trim().is_empty(),
+            "containers from an earlier run still run under {}: {running_c}",
+            lab.dir.display()
         );
     }
     if lab.dir.exists() {
-        sh(&format!(
-            "chflags -R 0 {0} && rm -rf {0}",
-            lab.dir.display()
-        ));
+        sh(&format!("rm -rf {}", lab.dir.display()));
     }
     std::fs::create_dir_all(&lab.dir).unwrap();
     lab.start_daemon();
@@ -325,9 +326,7 @@ fn app_survives_failures() {
     wait("the app to be ready", 300, app_ready);
     assert_eq!(running("web").len(), 2);
 
-    // Prometheus sees the cluster and what each container uses. The kernel
-    // updates a jail's resident memory once a second, so a container that
-    // has only just started may show none yet.
+    // Prometheus sees the cluster and what each container uses.
     let scrape = || {
         let (code, metrics) = get_at(METRICS, "/metrics").expect("metrics");
         assert_eq!(code, 200, "{metrics}");
@@ -371,8 +370,8 @@ fn app_survives_failures() {
             .find(|s| s["metadata"]["name"] == svc)
             .unwrap();
         assert_eq!(s["status"]["virtualIp"], vip, "{svc}");
-        let answer = sh(&format!("drill @10.200.0.1 {svc}.shop.legion A"));
-        assert!(answer.contains(&format!("IN	A	{vip}")), "{answer}");
+        let answer = sh(&format!("dig +short @10.200.0.1 {svc}.shop.legion A"));
+        assert_eq!(answer.trim(), vip, "{answer}");
     }
 
     // Both web tasks reach db and cache by name, through their VIPs.
@@ -462,12 +461,12 @@ fn app_survives_failures() {
     );
     assert_eq!(text(&out.stdout), "piped\n", "{}", text(&out.stderr));
     let tty = sh(&format!(
-        "script -q /dev/null {LEGION} --server {SERVER} --identity {} \
-         exec -t web -n shop -- /bin/sh -c 'test -t 0 && echo terminal' </dev/null",
+        "script -q -c \"{LEGION} --server {SERVER} --identity {} \
+         exec -t web -n shop -- /bin/sh -c 'test -t 0 && echo terminal'\" /dev/null </dev/null",
         identity().display()
     ));
     assert!(tty.contains("terminal"), "{tty:?}");
-    // Logs: inetd -d lists its services as it starts.
+    // Logs: store prints `legion-store` as it starts.
     let out = legion(&["logs", "db", "-n", "shop", "--tail", "100"]);
     let logs = text(&out.stdout) + &text(&out.stderr);
     assert!(logs.contains("legion-store"), "{logs}");
@@ -520,7 +519,7 @@ fn app_survives_failures() {
 
     // web's process dies: the container restarts under the policy.
     let (web, web_ip) = running("web")[0].clone();
-    lab.kill_process(&format!("shop_{web}_web"), "inetd");
+    lab.kill_process(&format!("shop_{web}_web"));
     wait("web to be restarted", 90, || {
         list("tasks")
             .iter()
@@ -557,7 +556,7 @@ fn app_survives_failures() {
     lab.stop_daemon();
     // What the daemon keeps for the pods it leaves running goes with the test.
     let tidy = format!(
-        "for i in legion0 wg0; do ifconfig $i destroy; done\n{}",
+        "for i in legion0 wg0; do ip link del $i 2>/dev/null || true; done\n{}",
         common::PF_TIDY
     );
     let _ = Command::new("sh").args(["-c", &tidy]).output();

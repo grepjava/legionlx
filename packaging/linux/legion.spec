@@ -39,6 +39,14 @@ Legion is a single-binary container orchestrator for Linux built on crun
 
 %install
 install -D -m 0755 bin/legion %{buildroot}%{_bindir}/legion
+install -d -m 0755 %{buildroot}%{_libexecdir}/legion/replication
+for plugin in postgres mysql mariadb redis; do
+    if [ -x "libexec/legion/replication/$plugin" ]; then
+        install -m 0755 "libexec/legion/replication/$plugin" \
+            "%{buildroot}%{_libexecdir}/legion/replication/$plugin"
+    fi
+done
+
 install -d -m 0755 %{buildroot}%{_unitdir}
 sed 's|/usr/local/bin/legion|/usr/bin/legion|g' systemd/legion.service \
     > %{buildroot}%{_unitdir}/legion.service
@@ -71,6 +79,9 @@ install -d -m 0755 %{buildroot}%{_sharedstatedir}/legion
 %license LICENSE
 %doc README.md docs/LINUX.md
 %{_bindir}/legion
+%dir %{_libexecdir}/legion
+%dir %{_libexecdir}/legion/replication
+%{_libexecdir}/legion/replication/*
 %{_unitdir}/legion.service
 %config(noreplace) %{_sysconfdir}/sysconfig/legion
 %{_sysctldir}/99-legion.conf

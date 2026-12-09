@@ -1427,7 +1427,7 @@ fn limited_pods_go_where_limits_hold() {
         .unwrap();
     assert_eq!(
         pending.status.message,
-        "no node can run it: 1 no limits (kern.racct.enable), 1 not active"
+        "no node can run it: 1 no limits (cgroups v2), 1 not active"
     );
 }
 

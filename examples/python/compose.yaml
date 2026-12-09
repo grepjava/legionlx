@@ -1,12 +1,11 @@
-# Python 3 from FreeBSD's packages: two tasks of a small HTTP server, its
-# code from a Config, published on port 30084 of every node. Your own app
-# is an image built FROM examples/python:3 with its code copied in (see
-# the Containerfile), and a command of its own instead of this one.
+# Python 3 on Linux: two tasks of a small HTTP server, its code from a Config,
+# published on port 30084 of every node. Your own app is an image built FROM
+# examples/python:3 (or python:3.12-slim) with its code copied in.
 #
 #   legion stack deploy hello-python -c examples/python/compose.yaml
 #
 # IMAGE is where the image is: `localhost/examples/python:3` once loaded
-# with `legion image load`, or a registry's reference.
+# with `legion image load`, or `python:3.12-slim` directly from Docker Hub.
 services:
   web:
     image: "${IMAGE:-localhost/examples/python:3}"
@@ -15,7 +14,9 @@ services:
     configs:
       - { source: app, target: /app/app.py }
     healthcheck:
-      test: ["CMD", "fetch", "-qo", "/dev/null", "http://127.0.0.1:8080/"]
+      test:
+        ["CMD", "/usr/local/bin/python3", "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/')"]
       interval: 5s
       retries: 3
     deploy:

@@ -1,5 +1,5 @@
 //! A node's ZFS pools as the cluster sees them (CONSOLE.md, phase 8),
-//! through the real daemon and CLI on FreeBSD as root, so ignored by
+//! through the real daemon and CLI on Linux as root, so ignored by
 //! default. A mirror of two files is made a pool; one side taken offline,
 //! `pool-degraded` is raised on the node within 30 s, and cleared once it
 //! is back; scrubs scheduled on the node, its agent scrubs the pool.
@@ -9,8 +9,7 @@
 //!     target/debug/deps/pools-<hash> --ignored --nocapture
 //! ```
 //!
-//! The lab directory is wiped first; remove it afterwards with
-//! `chflags -R 0` and `rm -rf`.
+//! The lab directory is wiped first; remove it afterwards with `rm -rf`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -18,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-// For the pf teardown its other lab tests share.
+// For the nftables teardown its other lab tests share.
 mod common;
 
 const LEGION: &str = env!("CARGO_BIN_EXE_legion");
@@ -142,7 +141,7 @@ fn alerted(lab: &Path, kind: &str, node: &str) -> Vec<Value> {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD; see the module docs"]
+#[ignore = "needs root and ZFS on Linux; see the module docs"]
 fn a_pool_losing_a_device_is_degraded_on_its_node_within_30_s() {
     let lab = PathBuf::from(env("LEGION_POOLS_LAB"));
     let zfs_root = env("LEGION_POOLS_ZFS_ROOT");
@@ -151,7 +150,7 @@ fn a_pool_losing_a_device_is_degraded_on_its_node_within_30_s() {
         "a pool {POOL} is left from an earlier run"
     );
     if lab.exists() {
-        sh(&format!("chflags -R 0 {0} && rm -rf {0}", lab.display()));
+        sh(&format!("rm -rf {}", lab.display()));
     }
     std::fs::create_dir_all(&lab).unwrap();
     let (a, b) = (lab.join("side-a"), lab.join("side-b"));
@@ -203,9 +202,7 @@ fn a_pool_losing_a_device_is_degraded_on_its_node_within_30_s() {
     assert!(
         host["release"]
             .as_str()
-            .is_some_and(|r| r.contains("RELEASE")
-                || r.contains("STABLE")
-                || r.contains("CURRENT")),
+            .is_some_and(|r| !r.is_empty() && r.contains('.')),
         "the host's release: {host}"
     );
     assert!(
@@ -255,7 +252,7 @@ fn a_pool_losing_a_device_is_degraded_on_its_node_within_30_s() {
         lab.join("daemon.log").display()
     );
     let tidy = format!(
-        "for i in legion0 wg0; do ifconfig $i destroy; done\n{}",
+        "for i in legion0 wg0; do ip link del $i 2>/dev/null || true; done\n{}",
         common::PF_TIDY
     );
     let _ = Command::new("sh").args(["-c", &tidy]).output();

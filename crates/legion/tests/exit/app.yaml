@@ -1,36 +1,13 @@
 # The phase 1 exit test's app (PHASE.md): web, a database and a cache, made
-# from FreeBSD base tools only. inetd runs a small sh script per connection.
+# from Alpine/BusyBox tools only. BusyBox nc runs a small sh script per connection.
 #
 #   web    HTTP on 8080: /healthz, /count (database), /hits (cache)
 #   db     a counter store on a ZFS volume: survives restarts and new pods
 #   cache  the same store on a tmpfs volume: lost with the pod
 #
 # web reaches the others by name through the node resolver, which answers
-# with their VIPs; pf balances them over the ready tasks. web is published
+# with their VIPs; nftables balances them over the ready tasks. web is published
 # on port 30080 of the node.
-apiVersion: legion/v1
-kind: Config
-metadata: { name: services, namespace: shop }
-spec:
-  # inetd takes service names, not port numbers.
-  text: |
-    legion-web    8080/tcp
-    legion-store  7000/tcp
----
-apiVersion: legion/v1
-kind: Config
-metadata: { name: inetd-web, namespace: shop }
-spec:
-  text: |
-    legion-web stream tcp nowait root /bin/sh sh /etc/legion/web.sh
----
-apiVersion: legion/v1
-kind: Config
-metadata: { name: inetd-store, namespace: shop }
-spec:
-  text: |
-    legion-store stream tcp nowait root /bin/sh sh /etc/legion/store.sh
----
 apiVersion: legion/v1
 kind: Config
 metadata: { name: web-sh, namespace: shop }
@@ -42,9 +19,7 @@ spec:
       [ -z "$(printf %s "$line" | tr -d '\r')" ] && break
     done
     reply() { printf 'HTTP/1.0 %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$1" "$2"; }
-    # 4 s: pf drops a SYN that lands on a port whose old state lingers,
-    # now and then, and TCP sends it again a second later.
-    ask() { printf '%s\n' "$2" | nc -N -w 4 "$1" 7000; }
+    ask() { printf '%s\n' "$2" | nc -w 4 "$1" 7000; }
     case "$path" in
       /healthz) reply "200 OK" ok ;;
       /count) n=$(ask db "INCR count") && [ -n "$n" ] && reply "200 OK" "$n" || reply "503 Service Unavailable" "no db" ;;
@@ -83,12 +58,10 @@ spec:
   pod:
     containers:
       - name: web
-        image: docker.io/freebsd/freebsd-notoolchain:15.1
-        command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+        image: docker.io/library/alpine:3.21
+        command: [/bin/sh, -c, "echo legion-web; exec /bin/busybox nc -lk -p 8080 -e /bin/sh /etc/legion/web.sh"]
         ports: [{ name: http, containerPort: 8080 }]
         configs:
-          - { name: services, target: /etc/services }
-          - { name: inetd-web, target: /etc/inetd.conf }
           - { name: web-sh, target: /etc/legion/web.sh }
         probes:
           readiness: { http: { port: http, path: /healthz }, period: 2s }
@@ -105,12 +78,10 @@ spec:
   pod:
     containers:
       - name: db
-        image: docker.io/freebsd/freebsd-notoolchain:15.1
-        command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+        image: docker.io/library/alpine:3.21
+        command: [/bin/sh, -c, "echo legion-store; exec /bin/busybox nc -lk -p 7000 -e /bin/sh /etc/legion/store.sh"]
         ports: [{ name: store, containerPort: 7000 }]
         configs:
-          - { name: services, target: /etc/services }
-          - { name: inetd-store, target: /etc/inetd.conf }
           - { name: store-sh, target: /etc/legion/store.sh }
         volumeMounts: [{ name: data, path: /data }]
         probes:
@@ -127,12 +98,10 @@ spec:
   pod:
     containers:
       - name: cache
-        image: docker.io/freebsd/freebsd-notoolchain:15.1
-        command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+        image: docker.io/library/alpine:3.21
+        command: [/bin/sh, -c, "echo legion-store; exec /bin/busybox nc -lk -p 7000 -e /bin/sh /etc/legion/store.sh"]
         ports: [{ name: store, containerPort: 7000 }]
         configs:
-          - { name: services, target: /etc/services }
-          - { name: inetd-store, target: /etc/inetd.conf }
           - { name: store-sh, target: /etc/legion/store.sh }
         volumeMounts: [{ name: data, path: /data }]
         probes:

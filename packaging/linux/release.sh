@@ -30,7 +30,6 @@ if [ -z "$ARCH" ]; then
     case "$(uname -m)" in
         x86_64) ARCH="amd64" ;;
         aarch64|arm64) ARCH="arm64" ;;
-        other) ARCH="$other" ;;
         *) ARCH="$(uname -m)" ;;
     esac
 fi
@@ -42,7 +41,12 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ -z "$BIN" ]; then
-    cargo build --manifest-path "$ROOT/Cargo.toml" --release --bin legion
+    cargo build --manifest-path "$ROOT/Cargo.toml" --release \
+        --bin legion \
+        --bin legion-replication-postgres \
+        --bin legion-replication-mysql \
+        --bin legion-replication-mariadb \
+        --bin legion-replication-redis
     BIN="$ROOT/target/release/legion"
 fi
 
@@ -51,6 +55,7 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+BIN_DIR="$(dirname "$BIN")"
 PKG="legion-${VERSION}-linux-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -58,6 +63,7 @@ trap 'rm -rf "$STAGE"' EXIT
 DEST="$STAGE/$PKG"
 mkdir -p \
     "$DEST/bin" \
+    "$DEST/libexec/legion/replication" \
     "$DEST/systemd" \
     "$DEST/etc" \
     "$DEST/sysctl.d" \
@@ -67,6 +73,13 @@ mkdir -p \
     "$DEST/docs"
 
 install -m 0755 "$BIN" "$DEST/bin/legion"
+for plugin in postgres mysql mariadb redis; do
+    pbin="$BIN_DIR/legion-replication-$plugin"
+    if [ -x "$pbin" ]; then
+        install -m 0755 "$pbin" "$DEST/libexec/legion/replication/$plugin"
+    fi
+done
+
 install -m 0644 "$ROOT/packaging/linux/legion.service" "$DEST/systemd/legion.service"
 install -m 0644 "$ROOT/packaging/linux/legion.env.example" "$DEST/etc/legion.env.example"
 install -m 0644 "$ROOT/packaging/linux/99-legion.conf" "$DEST/sysctl.d/99-legion.conf"

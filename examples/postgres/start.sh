@@ -2,7 +2,14 @@
 # the superuser postgres, its password the file /run/secrets/pg-password,
 # asked of every connection from the network.
 set -e
-: "${PGDATA:=/var/db/postgres/data}"
+: "${PGDATA:=/var/lib/postgresql/data/pgdata}"
+for dir in /usr/lib/postgresql/*/bin; do
+	if [ -d "$dir" ]; then
+		PATH="$dir:$PATH"
+	fi
+done
+export PATH
+
 if [ ! -s "$PGDATA/PG_VERSION" ]; then
 	password=/run/secrets/pg-password
 	if [ ! -s "$password" ]; then

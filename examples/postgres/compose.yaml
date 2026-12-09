@@ -1,8 +1,6 @@
-# PostgreSQL 17 from FreeBSD's packages: one server, its data on a Volume,
-# the superuser's password from a Secret made of POSTGRES_PASSWORD. Other
-# services of its namespace reach it as `postgres`, port 5432. PostgreSQL
-# needs SysV shared memory, which the namespace must allow:
-# `spec: { security: { allow: [sysvipc] } }` on the Namespace.
+# PostgreSQL 17 on Linux: one server, its data on a Volume, the superuser's
+# password from a Secret made of POSTGRES_PASSWORD. Other services of its
+# namespace reach it as `postgres`, port 5432.
 #
 #   POSTGRES_PASSWORD=... legion stack deploy db -n data \
 #       -c examples/postgres/compose.yaml
@@ -13,19 +11,16 @@ services:
   postgres:
     image: "${IMAGE:-localhost/examples/postgres:17}"
     ports: ["5432"]
-    volumes: ["data:/var/db/postgres"]
+    volumes: ["data:/var/lib/postgresql/data"]
     secrets:
       - { source: pg-password, target: /run/secrets/pg-password }
     healthcheck:
-      test: ["CMD", "/usr/local/bin/pg_isready", "-q", "-h", "127.0.0.1"]
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1"]
       interval: 5s
       retries: 5
     stop_grace_period: 30s
     x-legion:
       pod:
-        containers:
-          - name: postgres
-            security: { allow: [sysvipc] }
         # The Volume is root's; PostgreSQL runs as postgres.
         initContainers:
           - name: own
@@ -33,8 +28,8 @@ services:
             user: root
             command:
               [/usr/bin/install, -d, -o, postgres, -g, postgres, -m, "700",
-               /var/db/postgres/data]
-            volumeMounts: [{ name: data, path: /var/db/postgres }]
+               /var/lib/postgresql/data/pgdata]
+            volumeMounts: [{ name: data, path: /var/lib/postgresql/data }]
 volumes:
   data:
     x-legion: { size: 4Gi }

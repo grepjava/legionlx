@@ -1,5 +1,5 @@
 //! The examples in `examples/` (PLAN.md phase 8), each as its README says:
-//! `legion local` builds its image from FreeBSD's packages, every node loads it,
+//! `legion local` builds its image from Linux packages, every node loads it,
 //! and `legion stack deploy` runs its compose file on three nodes.
 //!
 //! - `base`: Legion's native base image, which the recipes build on.
@@ -12,8 +12,7 @@
 //! - `node`, `python`: a small HTTP server on ports 30083 and 30084.
 //!
 //! It drives real daemons, so it is ignored by default and run by hand on a
-//! FreeBSD host as root, with the lab of `tests/common`; `legion local`
-//! fetches FreeBSD's packages:
+//! Linux host as root, with the lab of `tests/common`:
 //!
 //! ```sh
 //! sudo LEGION_CLUSTER_LAB=/var/tmp/lexamples \
@@ -118,7 +117,7 @@ fn hits(body: &str) -> u64 {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn the_examples_run_as_their_readmes_say() {
     let mut lab = Lab::from_env();
     let builder = Local::new(&lab, &[]);
@@ -129,14 +128,14 @@ fn the_examples_run_as_their_readmes_say() {
     // The base first: the recipes are built FROM it, in the builder's store.
     builder.build_dir(
         &example("base"),
-        "examples/base:15.1",
+        "examples/base:latest",
         &lab.dir.join("base.json"),
     );
     lab.image(&builder, "static-site", "examples/nginx:1");
     lab.image(&builder, "counter", "examples/counter:1");
     lab.image(&builder, "redis", "examples/redis:1");
     lab.image(&builder, "postgres", "examples/postgres:17");
-    lab.image(&builder, "node", "examples/node:24");
+    lab.image(&builder, "node", "examples/node:22");
     lab.image(&builder, "python", "examples/python:3");
 
     step("static-site: nginx on port 30081 of every node");
@@ -145,7 +144,7 @@ fn the_examples_run_as_their_readmes_say() {
     wait("the page on every node", 120, || {
         lab.on_every_node(30081).iter().all(|b| {
             b.as_ref()
-                .is_ok_and(|b| b.contains("Served by nginx on FreeBSD"))
+                .is_ok_and(|b| b.contains("Served by nginx on Linux"))
         })
     });
 
@@ -205,14 +204,7 @@ fn the_examples_run_as_their_readmes_say() {
     lab.deploy("cache", "redis");
     wait("redis ready", 600, || lab.stack_ready("cache"));
     let cli = |args: &[&str]| {
-        let mut a = vec![
-            "exec",
-            "redis",
-            "-n",
-            "cache",
-            "--",
-            "/usr/local/bin/redis-cli",
-        ];
+        let mut a = vec!["exec", "redis", "-n", "cache", "--", "/usr/bin/redis-cli"];
         a.extend_from_slice(args);
         lab.ok(&a)
     };
@@ -239,7 +231,7 @@ fn the_examples_run_as_their_readmes_say() {
                 "--",
                 "/usr/bin/env",
                 &format!("PGPASSWORD={password}"),
-                "/usr/local/bin/psql",
+                "psql",
                 "-h",
                 "127.0.0.1",
                 "-U",
@@ -287,7 +279,7 @@ fn the_examples_run_as_their_readmes_say() {
         lab.stack_ready("hello-node") && lab.stack_ready("hello-python")
     });
     for (port, says) in [
-        (30083, "hello from node v24"),
+        (30083, "hello from node v22"),
         (30084, "hello from python 3"),
     ] {
         wait(&format!("{says} on every node"), 120, || {
