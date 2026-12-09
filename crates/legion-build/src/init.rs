@@ -1,6 +1,5 @@
-//! `legion local init`: scaffolds a FreeBSD `Containerfile` and `.containerignore`
-//! tailored for Legion (`docker.io/freebsd/freebsd-runtime:15.1` and
-//! `docker.io/freebsd/freebsd-notoolchain:15.1`).
+//! `legion local init`: scaffolds a Linux `Containerfile` and `.containerignore`
+//! tailored for Legion (Debian slim and official language base images).
 
 use std::path::{Path, PathBuf};
 
@@ -8,23 +7,23 @@ use clap::ValueEnum;
 
 use crate::Error;
 
-pub const DEFAULT_RELEASE: &str = "15.1";
+pub const DEFAULT_RELEASE: &str = "bookworm-slim";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Template {
-    /// Rust project (`Cargo.toml`): multi-stage build into `freebsd-runtime`
+    /// Rust project (`Cargo.toml`): multi-stage build into `debian:<release>`
     Rust,
-    /// Go project (`go.mod`): multi-stage build into `freebsd-runtime`
+    /// Go project (`go.mod`): multi-stage build into `debian:<release>`
     Go,
-    /// Node.js project (`package.json`): `freebsd-notoolchain` with `node` + `npm`
+    /// Node.js project (`package.json`): `node:22-slim`
     Node,
-    /// Python project (`pyproject.toml` / `requirements.txt`): `freebsd-notoolchain` with `python3`
+    /// Python project (`pyproject.toml` / `requirements.txt`): `python:3.12-slim`
     Python,
-    /// C/C++ project (`Makefile` / `CMakeLists.txt`): multi-stage build into `freebsd-runtime`
+    /// C/C++ project (`Makefile` / `CMakeLists.txt`): multi-stage build into `debian:<release>`
     C,
-    /// FreeBSD package service (`freebsd-notoolchain` + `pkg install`)
+    /// Linux package service (`debian:<release>` + `apt-get install`)
     Pkg,
-    /// Minimal static/prebuilt binary (`freebsd-runtime`)
+    /// Minimal static/prebuilt binary (`debian:<release>`)
     Runtime,
 }
 
@@ -60,22 +59,8 @@ pub struct InitOutcome {
     pub app_name: String,
 }
 
-/// Detects the FreeBSD release on the current host (e.g. `15.1` from
-/// `15.1-RELEASE`), falling back to [`DEFAULT_RELEASE`].
-pub fn detect_freebsd_release() -> String {
-    if cfg!(target_os = "freebsd")
-        && let Ok(out) = std::process::Command::new("freebsd-version")
-            .arg("-u")
-            .output()
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some((ver, _)) = text.trim().split_once('-')
-            && !ver.is_empty()
-        {
-            return ver.to_owned();
-        }
-    }
+/// Returns the default Linux base image tag ([`DEFAULT_RELEASE`]).
+pub fn default_base_release() -> String {
     DEFAULT_RELEASE.to_owned()
 }
 
@@ -89,10 +74,7 @@ pub fn detect_template(dir: &Path) -> Template {
         Template::Node
     } else if dir.join("pyproject.toml").exists() || dir.join("requirements.txt").exists() {
         Template::Python
-    } else if dir.join("Makefile").exists()
-        || dir.join("BSDMakefile").exists()
-        || dir.join("CMakeLists.txt").exists()
-    {
+    } else if dir.join("Makefile").exists() || dir.join("CMakeLists.txt").exists() {
         Template::C
     } else {
         Template::Pkg
@@ -149,7 +131,7 @@ pub fn scaffold(opts: &InitOptions) -> Result<InitOutcome, Error> {
         )));
     }
     let template = opts.template.unwrap_or_else(|| detect_template(&opts.dir));
-    let release = opts.release.clone().unwrap_or_else(detect_freebsd_release);
+    let release = opts.release.clone().unwrap_or_else(default_base_release);
     let app_name = opts
         .name
         .clone()
@@ -182,87 +164,76 @@ pub fn scaffold(opts: &InitOptions) -> Result<InitOutcome, Error> {
 pub fn render_containerfile(template: Template, release: &str, app_name: &str) -> String {
     match template {
         Template::Rust => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release} AS builder
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y rust pkgconf >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/rust:1-slim AS builder
 WORKDIR /src
 COPY . .
 RUN cargo build --release
 
-FROM docker.io/freebsd/freebsd-runtime:{release}
+FROM docker.io/library/debian:{release}
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /src/target/release/{app_name} /usr/local/bin/{app_name}
 USER nobody
 ENTRYPOINT ["/usr/local/bin/{app_name}"]
 "#
         ),
         Template::Go => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release} AS builder
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y go >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/golang:1 AS builder
 WORKDIR /src
 COPY . .
-RUN go build -o /out/{app_name} .
+RUN CGO_ENABLED=0 go build -o /out/{app_name} .
 
-FROM docker.io/freebsd/freebsd-runtime:{release}
+FROM docker.io/library/debian:{release}
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/{app_name} /usr/local/bin/{app_name}
 USER nobody
 ENTRYPOINT ["/usr/local/bin/{app_name}"]
 "#
         ),
-        Template::Node => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release}
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y node npm >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+        Template::Node => r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/node:22-slim
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY . .
 USER nobody
-CMD ["/usr/local/bin/node", "index.js"]
+CMD ["node", "index.js"]
 "#
-        ),
+        .to_owned(),
         Template::Python => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release}
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y python3 py311-pip >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/python:3.12-slim
 WORKDIR /app
 COPY . .
 USER nobody
-CMD ["/usr/local/bin/python3", "-m", "{module}"]
+CMD ["python3", "-m", "{module}"]
 "#,
             // A module's name has no hyphens: `my-app` is `my_app`.
             module = app_name.replace('-', "_")
         ),
         Template::C => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release} AS builder
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y llvm gmake pkgconf >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/debian:{release} AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 RUN make
 
-FROM docker.io/freebsd/freebsd-runtime:{release}
+FROM docker.io/library/debian:{release}
 COPY --from=builder /src/{app_name} /usr/local/bin/{app_name}
 USER nobody
 ENTRYPOINT ["/usr/local/bin/{app_name}"]
 "#
         ),
         Template::Pkg => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-notoolchain:{release}
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y ca_root_nss >/dev/null \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/debian:{release}
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . /app
 USER nobody
@@ -270,8 +241,8 @@ CMD ["/bin/sh"]
 "#
         ),
         Template::Runtime => format!(
-            r#"# Syntax: FreeBSD OCI image for Legion
-FROM docker.io/freebsd/freebsd-runtime:{release}
+            r#"# Syntax: Linux OCI image for Legion
+FROM docker.io/library/debian:{release}
 COPY {app_name} /usr/local/bin/{app_name}
 USER nobody
 ENTRYPOINT ["/usr/local/bin/{app_name}"]
@@ -315,14 +286,14 @@ mod tests {
         let out = scaffold(&InitOptions {
             dir: t.path().to_path_buf(),
             template: None,
-            release: Some("15.1".to_owned()),
+            release: Some("bookworm-slim".to_owned()),
             name: None,
             force: false,
         })
         .unwrap();
         assert_eq!(out.template, Template::Rust);
         let cf = std::fs::read_to_string(&out.containerfile).unwrap();
-        assert!(cf.contains("FROM docker.io/freebsd/freebsd-runtime:15.1"));
+        assert!(cf.contains("FROM docker.io/library/debian:bookworm-slim"));
         assert!(cf.contains("/usr/local/bin/demo-svc"));
         assert!(cf.contains("USER nobody"));
         assert!(out.containerignore.is_some());
@@ -333,7 +304,7 @@ mod tests {
         let out = scaffold(&InitOptions {
             dir: d.path().to_path_buf(),
             template: None,
-            release: Some("15.1".to_owned()),
+            release: Some("bookworm-slim".to_owned()),
             name: None,
             force: true,
         })

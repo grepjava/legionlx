@@ -291,7 +291,11 @@ pub fn extract(tar: &Path, root: &Path) -> Result<(), Error> {
 fn extract_command(tar: &Path, root: &Path) -> Command {
     let mut cmd = Command::new("tar");
     cmd.arg("-x");
-    if cfg!(target_os = "freebsd") {
+    if cfg!(target_os = "linux") {
+        // Owners as numbers (the image's, not this host's names), modes,
+        // and extended attributes.
+        cmd.args(["-p", "--numeric-owner", "--xattrs"]);
+    } else if cfg!(target_os = "freebsd") {
         // Owners as numbers (the image's, not this host's names), modes,
         // file flags, extended attributes; and flags cleared on files a
         // layer replaces.
@@ -410,7 +414,15 @@ pub fn archive(root: &Path, tar: &Path) -> Result<(), Error> {
 /// [`archive`]'s bsdtar; `tar` is `-` for its output.
 fn archive_command(root: &Path, tar: &Path) -> Command {
     let mut cmd = Command::new("tar");
-    if cfg!(target_os = "freebsd") {
+    if cfg!(target_os = "linux") {
+        // Reproducible PAX headers so archiving the same rootfs twice yields
+        // the same blob digest (GNU tar embeds PID and atime by default).
+        cmd.args([
+            "--numeric-owner",
+            "--xattrs",
+            "--pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime",
+        ]);
+    } else if cfg!(target_os = "freebsd") {
         cmd.args(["--numeric-owner", "--fflags", "--xattrs"]);
     }
     cmd.arg("-cf").arg(tar).arg("-C").arg(root).arg(".");

@@ -894,10 +894,10 @@ impl Client {
         Ok(tags)
     }
 
-    /// Searches the curated FreeBSD jail image catalog and Docker Hub for
+    /// Searches the curated Linux container image catalog and Docker Hub for
     /// `query`, returning up to `limit` hits. If Docker Hub cannot be reached
     /// (for example in an air-gapped cluster), returns the matching curated
-    /// FreeBSD catalog hits.
+    /// catalog hits.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<RegistryHit>, Error> {
         self.search_with_ghcr(query, limit, None).await
     }
@@ -929,7 +929,7 @@ impl Client {
             return self.search_ghcr(&g, limit, token).await;
         }
 
-        let mut out: Vec<RegistryHit> = FREEBSD_CATALOG
+        let mut out: Vec<RegistryHit> = LINUX_CATALOG
             .iter()
             .filter(|c| {
                 q.is_empty()
@@ -941,7 +941,7 @@ impl Client {
                 description: c.description.to_owned(),
                 stars: 0,
                 official: c.official,
-                source: "freebsd-catalog".to_owned(),
+                source: "linux-catalog".to_owned(),
                 suggested_tag: c.tag.to_owned(),
                 os: c.os.to_owned(),
             })
@@ -1289,7 +1289,7 @@ struct HubRepo {
     is_official: bool,
 }
 
-/// Built-in FreeBSD OCI jail base images & common runtimes.
+/// Built-in Linux OCI base images & common services.
 /// An image the search offers before asking any registry.
 struct CatalogEntry {
     name: &'static str,
@@ -1297,97 +1297,92 @@ struct CatalogEntry {
     /// A tag the image has (checked when the entry was written).
     tag: &'static str,
     os: &'static str,
-    /// Published by the FreeBSD project (or Docker), not a third party.
+    /// Published as an official Docker Library image, not a third party.
     official: bool,
 }
 
-const fn freebsd(name: &'static str, description: &'static str, tag: &'static str) -> CatalogEntry {
+const fn official_linux(
+    name: &'static str,
+    description: &'static str,
+    tag: &'static str,
+) -> CatalogEntry {
     CatalogEntry {
         name,
         description,
         tag,
-        os: "freebsd",
-        official: false,
-    }
-}
-
-const fn project(name: &'static str, description: &'static str) -> CatalogEntry {
-    CatalogEntry {
-        name,
-        description,
-        tag: "15.1",
-        os: "freebsd",
-        official: true,
-    }
-}
-
-/// FreeBSD images (and one Linux one, for `--linux` nodes): the FreeBSD
-/// project's base images, and application images from the daemonless
-/// project. No registry lists FreeBSD images, so they are
-/// listed here.
-const FREEBSD_CATALOG: &[CatalogEntry] = &[
-    project(
-        "ghcr.io/freebsd/freebsd-runtime",
-        "FreeBSD's base image: the runtime userland, the smallest base for a jail",
-    ),
-    project(
-        "ghcr.io/freebsd/freebsd-static",
-        "FreeBSD's base image for statically linked programs",
-    ),
-    project(
-        "ghcr.io/freebsd/freebsd-dynamic",
-        "FreeBSD's base image for dynamically linked programs",
-    ),
-    project(
-        "ghcr.io/freebsd/freebsd-notoolchain",
-        "FreeBSD's base system without the compilers: a base to pkg install into",
-    ),
-    project(
-        "ghcr.io/freebsd/freebsd-toolchain",
-        "FreeBSD's base system with the compilers, for building",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/base",
-        "FreeBSD base image with pkg, from the daemonless project",
-        "latest",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/nginx",
-        "nginx HTTP server and reverse proxy on FreeBSD, from the daemonless project",
-        "latest",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/caddy",
-        "Caddy web server with automatic HTTPS on FreeBSD, from the daemonless project",
-        "latest",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/postgres",
-        "PostgreSQL database server on FreeBSD, from the daemonless project",
-        "17",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/mariadb",
-        "MariaDB (MySQL) database server on FreeBSD, from the daemonless project",
-        "latest",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/redis",
-        "Redis in-memory data store on FreeBSD, from the daemonless project",
-        "latest",
-    ),
-    freebsd(
-        "ghcr.io/daemonless/jellyfin",
-        "Jellyfin media server on FreeBSD, from the daemonless project",
-        "latest",
-    ),
-    CatalogEntry {
-        name: "alpine",
-        description: "Alpine Linux: minimal Linux container image",
-        tag: "3.20",
         os: "linux",
         official: true,
-    },
+    }
+}
+
+/// Curated Linux base and service images offered immediately (including in
+/// air-gapped clusters before querying Docker Hub or ghcr.io).
+const LINUX_CATALOG: &[CatalogEntry] = &[
+    official_linux(
+        "debian",
+        "Debian Linux slim base image for general-purpose workloads",
+        "bookworm-slim",
+    ),
+    official_linux(
+        "ubuntu",
+        "Ubuntu LTS Linux base image",
+        "24.04",
+    ),
+    official_linux(
+        "alpine",
+        "Alpine Linux: minimal musl-based Linux container image",
+        "3.21",
+    ),
+    official_linux(
+        "nginx",
+        "nginx HTTP server and reverse proxy",
+        "alpine",
+    ),
+    official_linux(
+        "caddy",
+        "Caddy web server with automatic HTTPS",
+        "2-alpine",
+    ),
+    official_linux(
+        "postgres",
+        "PostgreSQL relational database server",
+        "17",
+    ),
+    official_linux(
+        "mariadb",
+        "MariaDB (MySQL-compatible) database server",
+        "11",
+    ),
+    official_linux(
+        "valkey/valkey",
+        "Valkey in-memory data store (Redis-compatible)",
+        "8-alpine",
+    ),
+    official_linux(
+        "redis",
+        "Redis in-memory data store",
+        "7-alpine",
+    ),
+    official_linux(
+        "node",
+        "Node.js JavaScript runtime",
+        "22-slim",
+    ),
+    official_linux(
+        "python",
+        "Python language runtime",
+        "3.12-slim",
+    ),
+    official_linux(
+        "rust",
+        "Rust toolchain for building Linux binaries",
+        "1-slim",
+    ),
+    official_linux(
+        "golang",
+        "Go toolchain for building Linux binaries",
+        "1",
+    ),
 ];
 
 /// The largest manifest or index taken, as most registries limit them.
@@ -1729,11 +1724,6 @@ mod tests {
         let os = |name: &str| hits.iter().find(|h| h.name == name).map(|h| h.os.clone());
         assert_eq!(os("postgres").as_deref(), Some("linux"), "{hits:?}");
         assert_eq!(os("someone/postgres").as_deref(), Some(""), "{hits:?}");
-        assert_eq!(
-            os("ghcr.io/daemonless/postgres").as_deref(),
-            Some("freebsd"),
-            "{hits:?}"
-        );
         let paths: Vec<String> = seen
             .lock()
             .unwrap()
@@ -1755,30 +1745,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn freebsd_catalog_matches_queries() {
+    async fn linux_catalog_matches_queries() {
         let c = Client::new().unwrap();
         let hits = c.search("postgres", 10).await.unwrap();
         assert!(
             hits.iter()
-                .any(|h| h.name == "ghcr.io/daemonless/postgres" && h.source == "freebsd-catalog"),
+                .any(|h| h.name == "postgres" && h.source == "linux-catalog"),
             "{hits:?}"
         );
         let empty = c.search("", 5).await.unwrap();
         assert_eq!(empty.len(), 5);
-        assert_eq!(empty[0].source, "freebsd-catalog");
+        assert_eq!(empty[0].source, "linux-catalog");
     }
 
     #[test]
-    fn the_catalog_says_each_image_s_os_and_only_the_projects_are_official() {
-        for c in FREEBSD_CATALOG {
-            assert!(c.os == "freebsd" || c.os == "linux", "{}", c.name);
+    fn the_catalog_says_each_image_s_os_and_tag() {
+        for c in LINUX_CATALOG {
+            assert_eq!(c.os, "linux", "{}", c.name);
             assert!(!c.tag.is_empty(), "{}", c.name);
-            assert_eq!(
-                c.official,
-                c.name.starts_with("ghcr.io/freebsd/") || c.name == "alpine",
-                "{}",
-                c.name
-            );
+            assert!(c.official, "{}", c.name);
         }
     }
 }

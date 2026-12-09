@@ -123,5 +123,5 @@ pub fn ensure(r: &ExternalResolver, listen: SocketAddr, version: &str) -> Result
 
 #[cfg(not(unix))]
 pub fn ensure(_: &ExternalResolver, _: SocketAddr, _: &str) -> Result<(), String> {
-    Err("the node resolver runs on FreeBSD".into())
+    Err("the node resolver runs on Unix".into())
 }

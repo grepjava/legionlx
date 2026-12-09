@@ -1260,11 +1260,8 @@ async fn policing_loop(
     }
 }
 
-/// Has pf see bridged traffic on the members (FreeBSD 15 does not by
-/// default), and frames for the host on the member they came in on as well
-/// as on the bridge: a pod's traffic to a VIP is checked there, before the
-/// VIP's translation. Host-wide: every bridge's members are filtered then,
-/// which a pass-by-default ruleset does not notice.
+/// Enables `br_netfilter` bridge netfilter sysctls so bridged pod frames
+/// traverse netfilter hooks cleanly when network policies are enforced.
 fn filter_bridges(sys: &dyn Sys) -> Result<(), String> {
     for name in [
         "net.bridge.bridge-nf-call-iptables",

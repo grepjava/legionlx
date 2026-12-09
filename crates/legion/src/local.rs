@@ -96,13 +96,13 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Scaffold a FreeBSD Containerfile and .containerignore
+    /// Scaffold a Linux Containerfile and .containerignore
     Init {
         /// Project template (auto-detected from Cargo.toml, go.mod, etc. if omitted)
         #[arg(long, short = 'T', value_enum)]
         template: Option<Template>,
 
-        /// FreeBSD base image release tag [default: host release or 15.1]
+        /// Linux base image tag [default: bookworm-slim]
         #[arg(long, short = 'r')]
         release: Option<String>,
 
@@ -119,7 +119,7 @@ pub enum Commands {
         dir: PathBuf,
     },
 
-    /// Build a FreeBSD OCI image from a Containerfile
+    /// Build a Linux OCI image from a Containerfile
     Build(BuildArgs),
 
     /// Run and test an image locally in a container matching Legion's runtime
@@ -148,7 +148,7 @@ pub enum Commands {
         #[arg(short = 'e', long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
 
-        /// Mount a host path into the container via nullfs (SRC:DEST[:ro])
+        /// Bind-mount a host path into the container (SRC:DEST[:ro])
         #[arg(short = 'v', long = "volume", value_name = "SRC:DEST[:ro]")]
         volumes: Vec<String>,
 
@@ -183,7 +183,7 @@ pub enum Commands {
         #[arg(short = 'p', long = "publish", value_name = "[IP:]HOST:CONTAINER")]
         publish: Vec<String>,
 
-        /// Allow mlock(2) inside the jail (`org.freebsd.jail.allow.mlock=true`)
+        /// Allow mlock(2) inside the container (`CAP_IPC_LOCK`)
         #[arg(long)]
         allow_mlock: bool,
 
@@ -228,7 +228,7 @@ pub enum Commands {
 
     /// Build on a host for each platform, then push one index of them all
     Publish {
-        /// A platform's build host: PLATFORM=DEST, as freebsd/arm64=me@host
+        /// A platform's build host: PLATFORM=DEST, as linux/arm64=me@host
         #[arg(long = "host", value_name = "PLATFORM=DEST", required = true)]
         hosts: Vec<String>,
 
@@ -1288,7 +1288,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
                 force: *force,
             })?;
             println!(
-                "Scaffolded {} (template: {}, FreeBSD {}, app: {})",
+                "Scaffolded {} (template: {}, base: {}, app: {})",
                 outcome.containerfile.display(),
                 outcome.template.as_str(),
                 outcome.release,

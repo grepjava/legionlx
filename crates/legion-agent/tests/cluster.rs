@@ -1191,10 +1191,13 @@ spec: { driver: nfs, size: 1Gi, nfs: { node: n1 } }
     })
     .await;
     let shared = n1.zfs_get(ds, "sharenfs").unwrap().unwrap();
-    assert!(shared.starts_with("-maproot=root "), "{shared}");
+    let hosts = shared
+        .strip_prefix("rw=")
+        .and_then(|s| s.strip_suffix(",no_root_squash,no_subtree_check"))
+        .unwrap_or_else(|| panic!("unexpected Linux sharenfs syntax: {shared}"));
     assert_eq!(
-        shared.split(' ').count(),
-        4,
+        hosts.split(':').count(),
+        3,
         "each of the three nodes: {shared}"
     );
     assert_eq!(n1.zfs_list(ds).unwrap()[0].quota, Some(1 << 30));

@@ -20,11 +20,17 @@ pub trait Runner: Send + Sync {
         args: &[String],
         stdin: Option<&str>,
     ) -> std::io::Result<CommandOutput>;
+
+    /// Whether a device node or file path exists on the host.
+    fn path_exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).exists()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandOutput {
     pub success: bool,
+    pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -68,6 +74,7 @@ impl Runner for Host {
         }
         Ok(CommandOutput {
             success: out.status.success(),
+            code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
@@ -957,7 +964,13 @@ impl<R: Runner> Sys for Shell<R> {
     }
 
     fn fs_type(&self, device: &str) -> Result<Option<String>> {
-        let a = args(["-o", "value", "-s", "TYPE", device]);
+        let a = args(["-p", "-o", "value", "-s", "TYPE", device]);
+        if !self.runner.path_exists(device) {
+            return Err(Error::Failed {
+                command: describe("blkid", &a),
+                message: format!("{device}: No such file or directory"),
+            });
+        }
         let out = self.output("blkid", &a, None)?;
         if out.success {
             let t = out.stdout.trim();
@@ -970,7 +983,13 @@ impl<R: Runner> Sys for Shell<R> {
     }
 
     fn fsck_preen(&self, device: &str) -> Result<()> {
-        self.run("fsck", &args(["-p", device])).map(drop)
+        let a = args(["-p", device]);
+        let out = self.output("fsck", &a, None)?;
+        // Linux fsck(8) / e2fsck(8): exit 0 = clean, exit 1 = errors corrected cleanly.
+        if out.success || out.code == Some(1) {
+            return Ok(());
+        }
+        Err(failed("fsck", &a, &out))
     }
 
     // Linux open-iscsi (`iscsiadm`).
@@ -1464,6 +1483,7 @@ mod tests {
     fn ok(stdout: &str) -> CommandOutput {
         CommandOutput {
             success: true,
+            code: Some(0),
             stdout: stdout.into(),
             stderr: String::new(),
         }
@@ -1472,6 +1492,16 @@ mod tests {
     fn err(stderr: &str) -> CommandOutput {
         CommandOutput {
             success: false,
+            code: Some(1),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn err_code(code: i32, stderr: &str) -> CommandOutput {
+        CommandOutput {
+            success: false,
+            code: Some(code),
             stdout: String::new(),
             stderr: stderr.into(),
         }
@@ -1504,6 +1534,10 @@ mod tests {
     }
 
     impl Runner for Script {
+        fn path_exists(&self, _path: &str) -> bool {
+            true
+        }
+
         fn run(
             &self,
             program: &str,
@@ -1950,9 +1984,10 @@ Target: iqn.2026-10.lan.legion:spike (non-flash)
                 "iscsiadm -m session -P 3",
                 err("iscsiadm: No active sessions.\n"),
             ),
-            ("blkid -o value -s TYPE /dev/sdb", ok("ext4\n")),
-            ("fsck -p /dev/sdb", ok("")),
-            ("blkid -o value -s TYPE /dev/sdc", err("")),
+            ("blkid -p -o value -s TYPE /dev/sdb", ok("ext4\n")),
+            ("fsck -p /dev/sdb", err_code(1, "recovered journal\n")),
+            ("fsck -p /dev/sdd", err_code(4, "UNEXPECTED INCONSISTENCY\n")),
+            ("blkid -p -o value -s TYPE /dev/sdc", err_code(2, "")),
         ]);
         let s = sh.iscsi_sessions().unwrap();
         assert_eq!(s.len(), 1);
@@ -1967,6 +2002,7 @@ Target: iqn.2026-10.lan.legion:spike (non-flash)
         sh.iscsi_detach(spike).unwrap();
         assert_eq!(sh.fs_type("/dev/sdb").unwrap().as_deref(), Some("ext4"));
         sh.fsck_preen("/dev/sdb").unwrap();
+        assert!(sh.fsck_preen("/dev/sdd").is_err());
         assert_eq!(sh.fs_type("/dev/sdc").unwrap(), None);
     }
 

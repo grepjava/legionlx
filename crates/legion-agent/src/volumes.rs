@@ -12,12 +12,13 @@
 //!   place.
 //! - **nfs**: the export, mounted for each task that uses it, in the
 //!   task's directory, so it goes with the task's other mounts.
-//! - **iscsi**: the node logs in to the target and mounts the LUN's UFS
-//!   file system once, for all its tasks using it; one node at a time, so
-//!   the Volume is bound to the node, and the node lets go (unmounts,
-//!   logs out, then tells the manager) once its last task using it is
-//!   gone. A LUN without UFS is refused, never formatted: what fstyp(8)
-//!   does not know may still be someone's data.
+//! - **iscsi**: the node logs in to the target and mounts the LUN's Linux
+//!   file system (`ext4`, `xfs`, or `btrfs`) once, for all its tasks using
+//!   it; one node at a time, so the Volume is bound to the node, and the
+//!   node lets go (unmounts, logs out, then tells the manager) once its
+//!   last task using it is gone. A LUN without a recognized file system is
+//!   refused, never formatted: what blkid(8) does not know may still be
+//!   someone's data.
 //! - **plugin**: the executable named in the node's plugin directory,
 //!   run as `<plugin> mount <dir>` and `<plugin> unmount <dir>` for each
 //!   task, with `{"namespace", "volume", "options"}` as JSON on its
@@ -442,7 +443,7 @@ fn mount_iscsi(
         tracing::info!(%path, "unmounting a volume mount no task records");
         sys.unmount(&path).map_err(e)?;
     }
-    sys.kld_load("iscsi").map_err(e)?;
+    sys.kld_load("iscsi_tcp").map_err(e)?;
     let session = |sys: &dyn Sys| -> Result<_, String> {
         Ok(sys
             .iscsi_sessions()
@@ -487,26 +488,26 @@ fn mount_iscsi(
         }
         std::thread::sleep(Duration::from_millis(250));
     };
-    match fs.as_deref() {
-        Some("ufs") => {}
+    let fstype = match fs.as_deref() {
+        Some(fs @ ("ext4" | "xfs" | "btrfs")) => fs,
         Some(other) => {
             return Err(format!(
-                "LUN {} of {} holds {other}; Legion mounts UFS",
+                "LUN {} of {} holds {other}; Legion mounts ext4, xfs, or btrfs",
                 iscsi.lun, iscsi.target
             ));
         }
         None => {
             return Err(format!(
-                "LUN {} of {} holds no file system; make a UFS one on it first (newfs)",
+                "LUN {} of {} holds no file system; format it first (e.g. mkfs.ext4)",
                 iscsi.lun, iscsi.target
             ));
         }
-    }
+    };
     // A node that went down using it leaves it unclean, which mounts
     // read-only at best: checked first, as boot checks its own.
     sys.fsck_preen(&device).map_err(e)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("creating {path}: {e}"))?;
-    sys.mount_fs("ufs", &device, &path, "nosuid").map_err(e)?;
+    sys.mount_fs(fstype, &device, &path, "nosuid").map_err(e)?;
     Ok(path)
 }
 

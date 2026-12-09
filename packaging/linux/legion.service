@@ -1,0 +1,28 @@
+[Unit]
+Description=Legion container orchestrator daemon
+Documentation=https://github.com/grepjava/legionlx
+After=network-online.target zfs.target zfs-mount.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Debian/Ubuntu (/etc/default/legion) and Fedora/RHEL (/etc/sysconfig/legion)
+EnvironmentFile=-/etc/default/legion
+EnvironmentFile=-/etc/sysconfig/legion
+ExecStart=/usr/local/bin/legion daemon $LEGION_OPTS
+Restart=on-failure
+RestartSec=3s
+
+# Leave pod container supervisors and node-resolver alive across daemon restarts.
+KillMode=process
+# Delegate cgroups v2 subtree management to Legion / crun.
+Delegate=yes
+
+LimitNOFILE=1048576
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+OOMScoreAdjust=-999
+
+[Install]
+WantedBy=multi-user.target

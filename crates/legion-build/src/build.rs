@@ -1705,7 +1705,7 @@ fn relay_ssh_agent(
     line: usize,
 ) -> Result<tokio::task::JoinHandle<()>, Error> {
     Err(Error::Build(format!(
-        "line {line}: ssh mounts need a FreeBSD host"
+        "line {line}: ssh mounts need a Unix host"
     )))
 }
 
@@ -2488,7 +2488,9 @@ pub(crate) fn resolve_in_jail(
 fn unpack_archive(archive: &Path, dst: &Path) -> Result<(), Error> {
     let mut cmd = std::process::Command::new("tar");
     cmd.arg("-x");
-    if cfg!(target_os = "freebsd") {
+    if cfg!(target_os = "linux") {
+        cmd.args(["-p", "--numeric-owner", "--xattrs"]);
+    } else if cfg!(target_os = "freebsd") {
         cmd.args(["-p", "--numeric-owner", "--fflags", "--xattrs"]);
     }
     let out = cmd.arg("-f").arg(archive).arg("-C").arg(dst).output()?;
@@ -2762,7 +2764,7 @@ fn make_fifo(path: &Path) -> Result<(), Error> {
 #[cfg(not(unix))]
 fn make_fifo(path: &Path) -> Result<(), Error> {
     Err(Error::Build(format!(
-        "{}: named pipes need a FreeBSD host",
+        "{}: named pipes need a Unix host",
         path.display()
     )))
 }

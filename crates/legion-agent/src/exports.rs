@@ -4,12 +4,14 @@
 //! (`ExportSync`), and the node makes its exports exactly that: each
 //! Volume's ZFS dataset under `<zfs root>/exports/<namespace>/<name>`,
 //! shared over NFS with the cluster's nodes (`sharenfs`), or its ZFS
-//! volume, formatted UFS when first made, a target in the file of targets
-//! ctld includes (`--iscsi-targets`), ctld reloaded when it changes. What
-//! is there and no longer listed stops being exported; its data stays, as
-//! a deleted ZFS Volume's does.
+//! volume, formatted ext4 when first made, written to the Linux LIO
+//! target configuration file (`--iscsi-targets`, JSON) and applied via
+//! `targetctl restore` when it changes. What is there and no longer
+//! listed stops being exported; its data stays, as a deleted ZFS
+//! Volume's does.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,17 +27,20 @@ use tonic::Status;
 /// How this node exports iSCSI LUNs.
 #[derive(Debug, Clone, Default)]
 pub struct IscsiConfig {
-    /// The file of targets Legion writes, which ctld's own configuration
-    /// includes (UCL, `.include`); none: no LUNs are exported here.
+    /// The LIO `saveconfig.json` file Legion writes and restores via
+    /// `targetctl restore`; none: no LUNs are exported here.
     pub targets: Option<PathBuf>,
-    /// The portal group, of ctld's configuration, the targets are on.
+    /// Target portal group identifier (numeric TPG tag, or default `1`).
     pub portal_group: String,
     /// `host[:port]` the nodes reach it at; by default this node's address.
     pub portal: Option<String>,
 }
 
-/// The default portal group's name.
+/// The default portal group's name (maps to LIO TPG tag `1`).
 pub const PORTAL_GROUP: &str = "legion";
+
+/// The default iSCSI target TCP port.
+const DEFAULT_ISCSI_PORT: u16 = 3260;
 
 /// The start of every target Legion makes: `<namespace>.<name>` follows.
 pub const TARGET_PREFIX: &str = "iqn.2026-11.invalid.legion:";
@@ -143,10 +148,16 @@ pub(crate) fn apply(
         }
     }
     if let Some(file) = &iscsi.targets
-        && let Err(e) = write_targets(sys, file, &iscsi.portal_group, &luns)
+        && let Err(e) = write_targets(
+            sys,
+            file,
+            &iscsi.portal_group,
+            iscsi.portal.as_deref(),
+            &luns,
+        )
     {
         for s in said.iter_mut().filter(|s| !s.target.is_empty()) {
-            s.message = format!("ctld: {e}");
+            s.message = format!("targetctl: {e}");
         }
     }
     said
@@ -155,6 +166,25 @@ pub(crate) fn apply(
 /// The target a provided LUN is.
 pub fn target(namespace: &str, volume: &str) -> String {
     format!("{TARGET_PREFIX}{namespace}.{volume}")
+}
+
+/// Formats OpenZFS-on-Linux `sharenfs` options for `clients`.
+///
+/// OpenZFS on Linux separates multiple hosts in `rw=` with `:`, so IPv6
+/// literals are wrapped in `[...]`. `no_root_squash` preserves container
+/// root UIDs just like a node's own dataset.
+fn format_sharenfs(clients: &[String]) -> String {
+    let hosts: Vec<String> = clients
+        .iter()
+        .map(|c| {
+            if c.contains(':') && !c.starts_with('[') {
+                format!("[{c}]")
+            } else {
+                c.clone()
+            }
+        })
+        .collect();
+    format!("rw={},no_root_squash,no_subtree_check", hosts.join(":"))
 }
 
 /// Makes `ds` (its quota `size`) and shares it with `clients` over NFS;
@@ -168,9 +198,7 @@ fn share(sys: &dyn Sys, ds: &str, size: Option<u64>, clients: &[String]) -> Resu
     if clients.is_empty() {
         return Err("no node to share it with".to_owned());
     }
-    // exports(5): what the hosts may do; root is root, as on a node's own
-    // dataset (the jails' users are numbered as on the node).
-    let value = format!("-maproot=root {}", clients.join(" "));
+    let value = format_sharenfs(clients);
     if sys
         .zfs_get(ds, "sharenfs")
         .map_err(|e| e.to_string())?
@@ -183,7 +211,7 @@ fn share(sys: &dyn Sys, ds: &str, size: Option<u64>, clients: &[String]) -> Resu
     Ok(path)
 }
 
-/// Makes the ZFS volume `ds` of `size` bytes, formatted UFS when it holds
+/// Makes the ZFS volume `ds` of `size` bytes, formatted ext4 when it holds
 /// no file system; its device.
 fn lun(sys: &dyn Sys, ds: &str, size: u64) -> Result<String, String> {
     if size == 0 {
@@ -212,20 +240,19 @@ fn lun(sys: &dyn Sys, ds: &str, size: u64) -> Result<String, String> {
         }
     };
     match fs.as_deref() {
-        Some("ufs") => {}
+        Some("ext4" | "xfs") => {}
         // Made here, empty: formatted once. What holds anything else is
         // someone's, and left alone.
         None => {
-            sys.run_program("newfs", &["-U", &device], "")
+            sys.run_program("mkfs.ext4", &["-F", "-q", &device], "")
                 .map_err(|e| format!("formatting {device}: {e}"))?;
         }
-        Some(other) => return Err(format!("{device} holds {other}, not UFS: left alone")),
+        Some(other) => return Err(format!("{device} holds {other}, not ext4/xfs: left alone")),
     }
     Ok(device)
 }
 
-/// Makes the file of targets, empty, if it is not there: ctld does not
-/// start with a configuration including a file that is missing.
+/// Makes the LIO target config file, empty, if it is not there.
 pub fn ensure_targets(file: &Path, group: &str) -> std::io::Result<()> {
     if file.exists() {
         return Ok(());
@@ -233,18 +260,19 @@ pub fn ensure_targets(file: &Path, group: &str) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(file, targets(group, &[]))
+    std::fs::write(file, targets(group, None, &[]))
 }
 
-/// Writes ctld's included targets, `luns` on `group`, and has ctld reload
-/// them if they changed.
+/// Writes the LIO `saveconfig.json` targets file for `luns` and restores
+/// it into kernel LIO via `targetctl restore` if it changed.
 fn write_targets(
     sys: &dyn Sys,
     file: &Path,
     group: &str,
+    portal: Option<&str>,
     luns: &[(String, String)],
 ) -> Result<(), String> {
-    let text = targets(group, luns);
+    let text = targets(group, portal, luns);
     if std::fs::read_to_string(file).is_ok_and(|now| now == text) {
         return Ok(());
     }
@@ -254,23 +282,114 @@ fn write_targets(
     let tmp = file.with_extension("new");
     std::fs::write(&tmp, &text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, file).map_err(|e| format!("writing {}: {e}", file.display()))?;
-    // `onereload`: whether or not rc.conf enables ctld.
-    sys.run_program("service", &["ctld", "onereload"], "")
+    let path = file
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 targets path: {}", file.display()))?;
+    sys.run_program("targetctl", &["restore", path], "")
         .map(drop)
         .map_err(|e| format!("reloading: {e}"))
 }
 
-/// ctld's UCL for `luns` (target, device) on portal group `group`: no
-/// authentication, as the portal group's own settings (which addresses it
-/// listens on) say who reaches it.
-pub fn targets(group: &str, luns: &[(String, String)]) -> String {
-    let mut out = String::from("# Written by Legion: the LUNs this node provides.\ntarget {\n");
-    for (target, device) in luns {
-        out.push_str(&format!(
-            "  \"{target}\" {{\n    auth-group = no-authentication\n    portal-group = {group}\n    lun = {{\n      0 {{ path = \"{device}\" }}\n    }}\n  }}\n"
-        ));
+/// Parses an optional `--iscsi-portal` (`ip`, `ip:port`, `[ipv6]:port`, or
+/// `host:port`) into a concrete LIO portal `(ip_address, port)`.
+fn portal_bind(portal: Option<&str>) -> (String, u16) {
+    let Some(raw) = portal.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("0.0.0.0".to_owned(), DEFAULT_ISCSI_PORT);
+    };
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return (sock.ip().to_string(), sock.port());
     }
-    out.push_str("}\n");
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return (ip.to_string(), DEFAULT_ISCSI_PORT);
+    }
+    if let Some((host, port_str)) = raw.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return (ip.to_string(), port);
+        }
+        return ("0.0.0.0".to_owned(), port);
+    }
+    ("0.0.0.0".to_owned(), DEFAULT_ISCSI_PORT)
+}
+
+/// Derives a unique LIO block backstore name from an iSCSI IQN target.
+fn backstore_name(target: &str) -> String {
+    let suffix = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
+    let sanitized: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("legion_{sanitized}")
+}
+
+/// Linux LIO `saveconfig.json` for `luns` (target IQN, block device).
+///
+/// Uses demo-mode TPG attributes (no CHAP authentication, read-write access)
+/// on the configured portal address; cluster network isolation restricts
+/// which nodes reach the portal.
+pub fn targets(group: &str, portal: Option<&str>, luns: &[(String, String)]) -> String {
+    let tag: u16 = group.parse::<u16>().ok().filter(|&n| n > 0).unwrap_or(1);
+    let (ip_address, port) = portal_bind(portal);
+
+    let mut storage_objects = Vec::with_capacity(luns.len());
+    let mut target_entries = Vec::with_capacity(luns.len());
+
+    for (iqn, device) in luns {
+        let name = backstore_name(iqn);
+        storage_objects.push(serde_json::json!({
+            "dev": device,
+            "name": name,
+            "plugin": "block",
+            "readonly": false,
+            "write_back": false,
+        }));
+        target_entries.push(serde_json::json!({
+            "fabric": "iscsi",
+            "wwn": iqn,
+            "tpgs": [
+                {
+                    "tag": tag,
+                    "enable": true,
+                    "attributes": {
+                        "authentication": 0,
+                        "cache_dynamic_acls": 1,
+                        "demo_mode_write_protect": 0,
+                        "generate_node_acls": 1,
+                    },
+                    "luns": [
+                        {
+                            "index": 0,
+                            "storage_object": format!("/backstores/block/{name}"),
+                        }
+                    ],
+                    "node_acls": [],
+                    "portals": [
+                        {
+                            "ip_address": ip_address,
+                            "port": port,
+                            "iser": false,
+                        }
+                    ],
+                }
+            ],
+        }));
+    }
+
+    let doc = serde_json::json!({
+        "fabric_modules": [],
+        "storage_objects": storage_objects,
+        "targets": target_entries,
+    });
+    let mut out = serde_json::to_string_pretty(&doc).expect("LIO config JSON serializes");
+    out.push('\n');
     out
 }
 
@@ -295,11 +414,11 @@ mod tests {
         let sys = FakeSys::new();
         sys.zfs_create("tank/legion", &[]).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("targets.ucl");
+        let file = dir.path().join("saveconfig.json");
         let iscsi = IscsiConfig {
             targets: Some(file.clone()),
-            portal_group: "pg0".into(),
-            portal: None,
+            portal_group: "2".into(),
+            portal: Some("10.0.0.5:3260".into()),
         };
         let lock = Mutex::new(());
         let opts = ExportSync {
@@ -307,7 +426,7 @@ mod tests {
                 wanted("shop", "files", "nfs", 1 << 30),
                 wanted("shop", "db", "iscsi", 4 << 30),
             ],
-            clients: vec!["10.0.0.1".into(), "10.0.0.2".into()],
+            clients: vec!["10.0.0.1".into(), "10.0.0.2".into(), "fd00::3".into()],
         };
         let said = apply(&sys, &lock, "tank/legion", &iscsi, &opts);
         assert_eq!(said[0].path, "/tank/legion/exports/shop/files", "{said:?}");
@@ -319,29 +438,41 @@ mod tests {
         let files = "tank/legion/exports/shop/files";
         assert_eq!(
             sys.zfs_get(files, "sharenfs").unwrap().as_deref(),
-            Some("-maproot=root 10.0.0.1 10.0.0.2")
+            Some("rw=10.0.0.1:10.0.0.2:[fd00::3],no_root_squash,no_subtree_check")
         );
         assert_eq!(sys.zfs_list(files).unwrap()[0].quota, Some(1 << 30));
-        // The LUN formatted once, and in ctld's targets, reloaded.
+        // The LUN formatted once as ext4, and restored into LIO via targetctl.
         let ran = sys.programs_run();
         assert!(
-            ran.contains(&"newfs -U /dev/zvol/tank/legion/exports/shop/db".to_owned()),
+            ran.contains(&"mkfs.ext4 -F -q /dev/zvol/tank/legion/exports/shop/db".to_owned()),
             "{ran:?}"
         );
         assert!(
-            ran.contains(&"service ctld onereload".to_owned()),
+            ran.contains(&format!("targetctl restore {}", file.display())),
             "{ran:?}"
         );
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(
-            text.contains("\"iqn.2026-11.invalid.legion:shop.db\""),
-            "{text}"
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            doc["storage_objects"][0]["dev"],
+            "/dev/zvol/tank/legion/exports/shop/db"
         );
-        assert!(text.contains("portal-group = pg0"), "{text}");
-        assert!(
-            text.contains("path = \"/dev/zvol/tank/legion/exports/shop/db\""),
-            "{text}"
+        assert_eq!(doc["storage_objects"][0]["name"], "legion_shop_db");
+        assert_eq!(doc["storage_objects"][0]["plugin"], "block");
+        assert_eq!(
+            doc["targets"][0]["wwn"],
+            "iqn.2026-11.invalid.legion:shop.db"
         );
+        assert_eq!(doc["targets"][0]["tpgs"][0]["tag"], 2);
+        assert_eq!(
+            doc["targets"][0]["tpgs"][0]["luns"][0]["storage_object"],
+            "/backstores/block/legion_shop_db"
+        );
+        assert_eq!(
+            doc["targets"][0]["tpgs"][0]["portals"][0]["ip_address"],
+            "10.0.0.5"
+        );
+        assert_eq!(doc["targets"][0]["tpgs"][0]["portals"][0]["port"], 3260);
 
         // Again, the same: nothing formatted or reloaded again.
         apply(&sys, &lock, "tank/legion", &iscsi, &opts);
@@ -357,7 +488,10 @@ mod tests {
             sys.zfs_get(files, "sharenfs").unwrap().as_deref(),
             Some("off")
         );
-        assert!(!std::fs::read_to_string(&file).unwrap().contains("shop.db"));
+        let empty_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(empty_doc["targets"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_doc["storage_objects"].as_array().unwrap().len(), 0);
         assert!(
             !sys.zfs_list("tank/legion/exports/shop/db")
                 .unwrap()

@@ -1,7 +1,7 @@
 //! Legion compatibility checks (`legion local check` and post-build lint):
 //! validates `Containerfile` instructions, `ImageConfig`, and the image's
 //! root file system (`/etc/passwd`, `/etc/group`, entrypoint executability,
-//! stop signal, and `pkg` cache cleanup) against what Legion supports.
+//! stop signal, and package cache cleanup) against what Legion supports.
 
 use std::path::Path;
 
@@ -10,7 +10,7 @@ use crate::oci::ImageConfig;
 use crate::{state, users};
 
 /// The `PATH` a container's process gets when its image sets none.
-const DEFAULT_PATH: &str = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin";
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -74,20 +74,27 @@ impl CheckReport {
     }
 }
 
-/// Whether a command in `text` runs pkg (or pkg-static) to `verb`, as
-/// `pkg install`, `pkg -y install` or `/usr/sbin/pkg-static install` do.
-fn runs_pkg(text: &str, verb: &str) -> bool {
+/// Whether any subcommand in `text` runs one of `bins` with `verb`.
+fn runs_tool(text: &str, bins: &[&str], verb: &str) -> bool {
     text.split(['&', ';', '|', '\n']).any(|command| {
         let mut words = command.split_whitespace();
         words
             .by_ref()
-            .any(|w| matches!(w.rsplit('/').next(), Some("pkg" | "pkg-static")))
+            .any(|w| w.rsplit('/').next().is_some_and(|b| bins.contains(&b)))
             && words.any(|w| w == verb)
     })
 }
 
+/// Whether a RUN step mounts a cache at any of `targets`.
+fn has_cache_mount(opts: &crate::containerfile::RunOptions, targets: &[&str]) -> bool {
+    opts.mounts.iter().any(|m| {
+        matches!(m, crate::containerfile::RunMount::Cache { target, .. }
+            if targets.contains(&target.trim_end_matches('/')))
+    })
+}
+
 /// Checks a parsed `Containerfile` for settings Legion does not use or
-/// FreeBSD image anti-patterns, in the stage built: `target`, or the last.
+/// Linux image anti-patterns, in the stage built: `target`, or the last.
 pub fn check_containerfile(cf: &Containerfile, target: Option<&str>) -> CheckReport {
     let mut report = CheckReport::default();
     let built = match target {
@@ -114,17 +121,41 @@ pub fn check_containerfile(cf: &Containerfile, target: Option<&str>) -> CheckRep
                     crate::containerfile::CommandForm::Shell(s) => s.clone(),
                     crate::containerfile::CommandForm::Exec(v) => v.join(" "),
                 };
-                // A cache mounted there keeps the packages out of the layer,
-                // and cleaning would empty the cache.
-                let cached = opts.mounts.iter().any(|m| {
-                    matches!(m, crate::containerfile::RunMount::Cache { target, .. }
-                        if target.trim_end_matches('/') == "/var/cache/pkg")
-                });
-                if runs_pkg(&text, "install") && !runs_pkg(&text, "clean") && !cached {
+                // Apt cache check
+                let apt_cached = has_cache_mount(opts, &["/var/lib/apt/lists", "/var/cache/apt"]);
+                let apt_cleans = text.contains("/var/lib/apt/lists") && text.contains("rm");
+                if runs_tool(&text, &["apt-get", "apt"], "install") && !apt_cleans && !apt_cached {
                     report.warn(
                         "LEGION002",
                         format!(
-                            "line {}: `pkg install` without `pkg clean -ay && rm -rf /var/db/pkg/repos /var/cache/pkg/*` in the same RUN step leaves package caches in the layer",
+                            "line {}: `apt-get install` without cleaning `/var/lib/apt/lists/*` in the same RUN step leaves package lists in the layer",
+                            sp.line
+                        ),
+                    );
+                }
+                // Dnf/yum cache check
+                let dnf_cached = has_cache_mount(opts, &["/var/cache/dnf", "/var/cache/yum"]);
+                if runs_tool(&text, &["dnf", "dnf5", "yum", "microdnf"], "install")
+                    && !runs_tool(&text, &["dnf", "dnf5", "yum", "microdnf"], "clean")
+                    && !dnf_cached
+                {
+                    report.warn(
+                        "LEGION002",
+                        format!(
+                            "line {}: `dnf install` without `dnf clean all` in the same RUN step leaves package caches in the layer",
+                            sp.line
+                        ),
+                    );
+                }
+                // Apk cache check
+                let apk_cached = has_cache_mount(opts, &["/var/cache/apk"]);
+                let apk_no_cache = text.contains("--no-cache")
+                    || (text.contains("/var/cache/apk") && text.contains("rm"));
+                if runs_tool(&text, &["apk"], "add") && !apk_no_cache && !apk_cached {
+                    report.warn(
+                        "LEGION002",
+                        format!(
+                            "line {}: `apk add` without `--no-cache` leaves `/var/cache/apk` data in the layer",
                             sp.line
                         ),
                     );
@@ -138,7 +169,7 @@ pub fn check_containerfile(cf: &Containerfile, target: Option<&str>) -> CheckRep
                 report.error(
                     "LEGION003",
                     format!(
-                        "line {}: STOPSIGNAL {sig:?} is not supported by Legion's jail runtime",
+                        "line {}: STOPSIGNAL {sig:?} is not supported by Legion's container runtime",
                         sp.line
                     ),
                 );
@@ -235,7 +266,7 @@ pub fn check_image(config: &ImageConfig, rootfs: Option<&Path>) -> CheckReport {
         }
 
         if !config.config.working_dir.is_empty() {
-            // Links in it are followed inside the image, as the jail would.
+            // Links in it are followed inside the image, as the container runtime would.
             let wd = crate::build::resolve_in_jail(root, &config.config.working_dir, true);
             if !wd.is_ok_and(|wd| wd.is_dir()) {
                 report.warn(
@@ -248,14 +279,16 @@ pub fn check_image(config: &ImageConfig, rootfs: Option<&Path>) -> CheckReport {
             }
         }
 
-        // Check for leftover FreeBSD pkg cache
+        // Check for leftover Linux package manager caches
         let in_image =
             |p: &str| crate::build::resolve_in_jail(root, p, true).is_ok_and(|d| dir_non_empty(&d));
-        let has_cache = in_image("/var/cache/pkg") || in_image("/var/db/pkg/repos");
+        let has_cache = in_image("/var/lib/apt/lists")
+            || in_image("/var/cache/dnf")
+            || in_image("/var/cache/apk");
         if has_cache {
             report.warn(
                 "LEGION002",
-                "image contains leftover `/var/cache/pkg` or `/var/db/pkg/repos` data; clean them in the `RUN` step to keep pulls fast",
+                "image contains leftover package manager cache (`/var/lib/apt/lists`, `/var/cache/dnf`, or `/var/cache/apk`); clean it in the `RUN` step to keep pulls fast",
             );
         }
     }
@@ -320,7 +353,7 @@ mod tests {
     #[test]
     fn catches_missing_user_bad_signal_and_healthcheck() {
         let cf = Containerfile::parse(
-            "FROM docker.io/freebsd/freebsd-runtime:15.1\nHEALTHCHECK CMD /bin/true\nSTOPSIGNAL SIGBAD\n",
+            "FROM docker.io/library/debian:bookworm-slim\nHEALTHCHECK CMD /bin/true\nSTOPSIGNAL SIGBAD\n",
         )
         .unwrap();
         let rep = check_containerfile(&cf, None);
@@ -345,22 +378,25 @@ mod tests {
             1
         );
 
-        // `pkg install` over a cache mount of /var/cache/pkg leaves nothing
-        // to clean.
-        let pkg = |run: &str| {
+        // Package installs without cleanup or cache mounts warn with LEGION002.
+        let warns_cache = |run: &str| {
             let cf = Containerfile::parse(&format!("FROM scratch\n{run}\n")).unwrap();
             check_containerfile(&cf, None)
                 .findings
                 .iter()
                 .any(|f| f.code == "LEGION002")
         };
-        assert!(pkg("RUN pkg install -y curl"));
-        assert!(pkg("RUN pkg -y install curl"));
-        assert!(pkg("RUN /usr/sbin/pkg-static install -y curl && echo done"));
-        assert!(!pkg("RUN pkg -y install curl && pkg clean -ay"));
-        assert!(!pkg(
-            "RUN --mount=type=cache,target=/var/cache/pkg pkg install -y curl"
+        assert!(warns_cache("RUN apt-get update && apt-get install -y curl"));
+        assert!(!warns_cache(
+            "RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*"
         ));
+        assert!(!warns_cache(
+            "RUN --mount=type=cache,target=/var/lib/apt/lists apt-get install -y curl"
+        ));
+        assert!(warns_cache("RUN dnf install -y curl"));
+        assert!(!warns_cache("RUN dnf install -y curl && dnf clean all"));
+        assert!(warns_cache("RUN apk add curl"));
+        assert!(!warns_cache("RUN apk add --no-cache curl"));
 
         // With `--target`, the stage built is checked, not the last.
         let cf = Containerfile::parse(
@@ -375,14 +411,10 @@ mod tests {
         std::fs::create_dir_all(t.path().join("bin")).unwrap();
         std::fs::write(
             t.path().join("etc/passwd"),
-            "root:*:0:0:root:/root:/bin/sh\nnobody:*:65534:65534:Unprivileged:/nonexistent:/usr/sbin/nologin\n",
+            "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:Unprivileged:/nonexistent:/usr/sbin/nologin\n",
         )
         .unwrap();
-        std::fs::write(
-            t.path().join("etc/group"),
-            "wheel:*:0:root\nnobody:*:65534:\n",
-        )
-        .unwrap();
+        std::fs::write(t.path().join("etc/group"), "root:x:0:\nnobody:x:65534:\n").unwrap();
         let sh = t.path().join("bin/sh");
         std::fs::write(&sh, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]

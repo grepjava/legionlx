@@ -2318,9 +2318,9 @@ async fn network_volumes() {
     let h = Harness::new().await;
     h.rt.add_image("app:1");
     let iqn = "iqn.2026-10.lan.legion:block";
-    h.sys.add_iscsi_target(iqn, &[(0, "da0", Some("ufs"))]);
+    h.sys.add_iscsi_target(iqn, &[(0, "sda", Some("ext4"))]);
     // As the last node to use it left it, going down.
-    h.sys.make_unclean("/dev/da0");
+    h.sys.make_unclean("/dev/sda");
     // Its device node comes a moment after the session names it.
     h.sys.devices_late(3);
     let plugin = format!("{}/store", legion_agent::DEFAULT_PLUGIN_DIR);
@@ -2387,7 +2387,7 @@ async fn network_volumes() {
         .join("block");
     let block = block.to_str().unwrap();
     assert_eq!(h.sys.iscsi_targets(), [iqn]);
-    assert_eq!(h.sys.mount_source(block).as_deref(), Some("ufs /dev/da0"));
+    assert_eq!(h.sys.mount_source(block).as_deref(), Some("ext4 /dev/sda"));
     assert_eq!(volume_node("block"), NODE);
     // The plugin mounted its volume, unshared, so bound as well.
     let objects = task_volume(&one, "objects");
@@ -2464,7 +2464,7 @@ async fn volumes_on_luns_of_one_target() {
     h.rt.add_image("app:1");
     let iqn = "iqn.2026-10.lan.legion:luns";
     h.sys
-        .add_iscsi_target(iqn, &[(0, "da0", Some("ufs")), (1, "da1", Some("ufs"))]);
+        .add_iscsi_target(iqn, &[(0, "sda", Some("ext4")), (1, "sdb", Some("xfs"))]);
     for (name, lun) in [("lun0", 0), ("lun1", 1)] {
         h.write(
             Object::new(
@@ -2506,8 +2506,8 @@ async fn volumes_on_luns_of_one_target() {
     h.wait_state(&one, TaskState::Running).await;
     h.wait_state(&two, TaskState::Running).await;
     assert_eq!(h.sys.iscsi_targets(), [iqn]);
-    assert_eq!(mount("lun0").as_deref(), Some("ufs /dev/da0"));
-    assert_eq!(mount("lun1").as_deref(), Some("ufs /dev/da1"));
+    assert_eq!(mount("lun0").as_deref(), Some("ext4 /dev/sda"));
+    assert_eq!(mount("lun1").as_deref(), Some("xfs /dev/sdb"));
 
     // The first goes: its LUN is unmounted and let go, and the target
     // stays logged in for the other.
@@ -2515,7 +2515,7 @@ async fn volumes_on_luns_of_one_target() {
     eventually("lun0 let go", || volume_node("lun0").is_empty()).await;
     assert_eq!(mount("lun0"), None);
     assert_eq!(h.sys.iscsi_targets(), [iqn]);
-    assert_eq!(mount("lun1").as_deref(), Some("ufs /dev/da1"));
+    assert_eq!(mount("lun1").as_deref(), Some("xfs /dev/sdb"));
     assert_eq!(volume_node("lun1"), NODE);
     // The last goes: logged out.
     h.delete(&two).await;
@@ -2530,8 +2530,8 @@ async fn a_mounted_lun_is_used_only_from_its_source() {
     let h = Harness::new().await;
     h.rt.add_image("app:1");
     let (old, new) = ("iqn.2026-10.lan.legion:old", "iqn.2026-10.lan.legion:new");
-    h.sys.add_iscsi_target(old, &[(0, "da0", Some("ufs"))]);
-    h.sys.add_iscsi_target(new, &[(0, "da1", Some("ufs"))]);
+    h.sys.add_iscsi_target(old, &[(0, "sda", Some("ext4"))]);
+    h.sys.add_iscsi_target(new, &[(0, "sdb", Some("ext4"))]);
     let iscsi = |target: &str| serde_json::json!({ "driver": "iscsi", "iscsi": { "portal": "192.0.2.9", "target": target } });
     h.write(
         Object::new(Kind::Volume, "shop", "block", iscsi(old)),
@@ -2550,7 +2550,7 @@ async fn a_mounted_lun_is_used_only_from_its_source() {
     let block = block.to_str().unwrap().to_owned();
     let one = h.task("app-1", pod).await;
     h.wait_state(&one, TaskState::Running).await;
-    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ufs /dev/da0"));
+    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ext4 /dev/sda"));
 
     // The Volume names another target while the node still mounts the old
     // one for a task: a new task is not handed the old LUN.
@@ -2566,7 +2566,7 @@ async fn a_mounted_lun_is_used_only_from_its_source() {
         "{}",
         st.message
     );
-    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ufs /dev/da0"));
+    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ext4 /dev/sda"));
 
     // Once the old one's task is gone, the new target is mounted.
     h.delete(&one).await;
@@ -2576,7 +2576,7 @@ async fn a_mounted_lun_is_used_only_from_its_source() {
     .await;
     let three = h.task("app-3", pod).await;
     h.wait_state(&three, TaskState::Running).await;
-    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ufs /dev/da1"));
+    assert_eq!(h.sys.mount_source(&block).as_deref(), Some("ext4 /dev/sdb"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2593,7 +2593,7 @@ async fn network_volume_problems() {
     // A LUN with no file system is refused, not formatted; the node lets
     // go of it.
     h.sys
-        .add_iscsi_target("iqn.2026-10.lan.legion:blank", &[(0, "da1", None)]);
+        .add_iscsi_target("iqn.2026-10.lan.legion:blank", &[(0, "sdb", None)]);
     h.write(
         Object::new(
             Kind::Volume,

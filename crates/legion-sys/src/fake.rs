@@ -552,7 +552,7 @@ must destroy them to overwrite it"
     }
 
     /// An iSCSI target this host may log in to, its LUNs as devices
-    /// (`da0`) holding file systems (`ufs`, or none).
+    /// (`sda`) holding file systems (`ext4`, `xfs`, `btrfs`, or none).
     pub fn add_iscsi_target(&self, target: &str, luns: &[(u32, &str, Option<&str>)]) {
         let mut s = self.state();
         let devices = luns.iter().map(|(l, d, _)| (*l, (*d).to_owned())).collect();
@@ -585,7 +585,7 @@ must destroy them to overwrite it"
 
     /// Makes `program` a volume plugin.
     /// What each file system mounted with a source was mounted from:
-    /// `nfs server:/path`, `ufs /dev/da0`.
+    /// `nfs server:/path`, `ext4 /dev/sda`.
     pub fn mount_sources(&self) -> Vec<String> {
         self.state().sources.values().cloned().collect()
     }
@@ -1698,10 +1698,11 @@ impl Sys for FakeSys {
     }
 
     fn mount_fs(&self, fstype: &str, source: &str, target: &str, _options: &str) -> Result<()> {
-        if fstype == "ufs" && !self.state().filesystems.contains_key(source) {
-            return Err(fail("mount", format!("{source}: Invalid argument")));
+        let is_block = matches!(fstype, "ext4" | "xfs" | "btrfs");
+        if is_block && !self.state().filesystems.contains_key(source) {
+            return Err(fail("mount", format!("{source}: wrong fs type or bad superblock")));
         }
-        if fstype == "ufs" && self.state().unclean.contains(source) {
+        if is_block && self.state().unclean.contains(source) {
             return Err(fail(
                 "mount",
                 format!("{source}: R/W mount denied. Filesystem is not clean - run fsck."),
@@ -1799,21 +1800,23 @@ impl Sys for FakeSys {
                 .collect::<Vec<_>>()
                 .join(" "),
         );
-        // The base system's: a ZFS volume formatted, a service told, pf
-        // checked or loaded, rc.conf set (failing where told to).
+        // Host utilities: formatting a ZFS volume (mkfs.ext4) and restoring
+        // LIO iSCSI targets (targetctl restore), failing where configured.
         let line = s.ran.last().cloned().unwrap_or_default();
-        if matches!(program, "pfctl" | "sysrc") {
-            if s.failing.remove(&line) {
-                return Err(fail(program, "failed (fake)"));
-            }
-            return Ok(String::new());
-        }
         match (program, args) {
-            ("newfs", [.., device]) if device.starts_with("/dev/zvol/") => {
-                s.filesystems.insert((*device).to_owned(), "ufs".to_owned());
+            ("mkfs.ext4", [.., device]) if device.starts_with("/dev/zvol/") => {
+                if s.failing.remove(&line) {
+                    return Err(fail(program, "failed (fake)"));
+                }
+                s.filesystems.insert((*device).to_owned(), "ext4".to_owned());
                 return Ok(String::new());
             }
-            ("service", [_, _]) => return Ok(String::new()),
+            ("targetctl", ["restore", _]) => {
+                if s.failing.remove(&line) {
+                    return Err(fail(program, "failed (fake)"));
+                }
+                return Ok(String::new());
+            }
             _ => {}
         }
         if let Some(out) = s.program_outputs.get(program).cloned() {

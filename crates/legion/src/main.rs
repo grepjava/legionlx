@@ -222,13 +222,12 @@ enum Command {
         /// /usr/local/libexec/legion/replication].
         #[arg(long)]
         replication_plugins: Option<PathBuf>,
-        /// The file of iSCSI targets this node writes for the LUNs it
-        /// provides (`iscsi: { node }`), which ctld's own UCL
-        /// configuration includes (`.include "FILE"`); without it the node
-        /// provides none. ctld is reloaded when it changes.
+        /// The LIO saveconfig JSON file this node writes for the iSCSI LUNs
+        /// it provides (`iscsi: { node }`), applied via `targetctl restore`
+        /// when it changes; without it the node provides none.
         #[arg(long)]
         iscsi_targets: Option<PathBuf>,
-        /// The portal group, of ctld's configuration, its targets are on.
+        /// Target portal group identifier (numeric LIO TPG tag, default 1).
         #[arg(long, default_value = "legion")]
         iscsi_portal_group: String,
         /// `host[:port]` the nodes reach that portal group at [default:
@@ -506,7 +505,7 @@ enum Command {
     /// Images, builds and containers on this host alone, without a cluster.
     #[command(name = "local")]
     Local(local::Cli),
-    /// Build a FreeBSD OCI image from a Containerfile.
+    /// Build a Linux OCI image from a Containerfile.
     Build(local::BuildCli),
     /// People's access: user certificates and their roles.
     User {
@@ -933,7 +932,7 @@ pub enum ImageCommand {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Search the FreeBSD jail image catalog and Docker Hub.
+    /// Search the Linux container image catalog and Docker Hub.
     Search {
         query: Option<String>,
         #[arg(long, default_value_t = 20)]
