@@ -4,9 +4,9 @@ Written 20 November 2026, at main 2ce337b. A plan, not a commitment: it
 says what a Linux node of Legion would take, in what order, and how each
 step is known to be done. Nothing here is built yet.
 
-**Status: kept in view, not scheduled** (decided 20 November 2026).
-Legion's work stays on FreeBSD; this plan is taken up only when that
-changes.
+**Status: active in `legionlx`** (forked from `grepjava/legion` at `2c08345a`).
+This repository tracks Legion's port to Linux while keeping the product name,
+binary (`legion`), API, CLI, and console unchanged.
 
 ## Goal
 
