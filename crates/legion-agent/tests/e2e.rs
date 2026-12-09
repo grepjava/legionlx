@@ -80,7 +80,6 @@ impl Cluster {
         sys.set_default_interface("re0");
         // What legion doctor requires of a host: else the node takes no
         // new tasks.
-        sys.set_main_rules(&format!("{}\n", legion_net::lb::HOOKS.join("\n")));
         sys.zfs_create("tank/legion", &[]).unwrap();
         let rt = Arc::new(FakeRuntime::new(sys.clone()));
         let mut config = AgentConfig::new("n1", dir.path().join("tasks"));
@@ -292,34 +291,41 @@ async fn apply_to_running_pods() {
             }]
     })
     .await;
-    // pf balances the VIP and the published port over the ready tasks.
-    let table = format!("s{uid}");
-    eventually("the service's pf table", async || {
-        // With the tasks' IPv6 twins.
+    // nftables balances the VIP and the published port over the ready tasks.
+    eventually("the service's nftables backends", async || {
         let twins =
             ["fd00:10:200::2", "fd00:10:200::3"].map(|a| a.parse::<std::net::IpAddr>().unwrap());
         let mut want: Vec<std::net::IpAddr> = both.iter().map(|&a| a.into()).collect();
         want.extend(twins);
-        c.sys.pf_table_show(legion_net::lb::ANCHOR, &table).unwrap() == want
+        want.sort();
+        c.sys
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+            .is_some_and(|t| legion_net::lb::backends_in_table(&t, &uid) == want)
     })
     .await;
-    let rules = c.sys.anchor(legion_net::lb::ANCHOR).unwrap();
+    let rules = c
+        .sys
+        .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+        .unwrap();
     assert!(
         rules.contains(&format!(
-            "rdr pass on legion0 inet proto tcp to 10.201.0.1 port 80 tag LSVC -> <{table}> port 8080"
+            "ip daddr 10.201.0.1 tcp dport 80 jump s{uid}_tcp_8080_v4"
         )),
         "{rules}"
     );
-    assert!(rules.contains("to (re0) port 30000"), "{rules}");
     assert!(
-        rules.contains("nat pass on re0 inet from 10.200.0.0/24"),
+        rules.contains("iifname \"re0\" meta nfproto ipv4 fib daddr type local tcp dport 30000"),
         "{rules}"
     );
-    assert_eq!(c.sys.sysctl("net.inet.ip.forwarding").as_deref(), Some("1"));
-    // pf sees the pod bridge's members, for network policy.
+    assert!(
+        rules.contains("oifname \"re0\" ip saddr 10.200.0.0/24 ip daddr != 10.200.0.0/16 masquerade"),
+        "{rules}"
+    );
+    assert_eq!(c.sys.sysctl("net.ipv4.ip_forward").as_deref(), Some("1"));
+    // br_netfilter enables netfilter on bridged pod traffic for network policy.
     for name in [
-        "net.link.bridge.pfil_member",
-        "net.link.bridge.pfil_local_phys",
+        "net.bridge.bridge-nf-call-iptables",
+        "net.bridge.bridge-nf-call-ip6tables",
     ] {
         assert_eq!(c.sys.sysctl(name).as_deref(), Some("1"), "{name}");
     }

@@ -581,7 +581,7 @@ async fn runs_a_pod() {
         std::slice::from_ref(&host_end)
     );
     let inside = h.sys.interfaces(Some(&infra)).unwrap();
-    assert_eq!(inside.len(), 2, "lo0 and the pod's end: {inside:?}");
+    assert_eq!(inside.len(), 2, "lo and eth0: {inside:?}");
     let routes = h.sys.routes(Some(&infra));
     assert_eq!(
         routes[&legion_sys::Destination::Default].to_string(),
@@ -595,7 +595,7 @@ async fn runs_a_pod() {
     assert!(h.sys.all_cgroup_limits().is_empty());
     assert!(h.sys.netns_list().unwrap().is_empty());
     assert!(h.sys.interface(&host_end).is_none());
-    assert_eq!(h.sys.interfaces(None).unwrap(), ["lo0", legion_net::BRIDGE]);
+    assert_eq!(h.sys.interfaces(None).unwrap(), ["lo", legion_net::BRIDGE]);
 
     // The next pod reuses the freed address.
     let next = h.task("web-2", WEB).await;
@@ -1179,7 +1179,7 @@ async fn init_containers_run_first_and_can_be_stopped() {
     h.shut_down(&key).await;
     h.wait_state(&key, TaskState::Shutdown).await;
     assert!(h.rt.containers().is_empty());
-    assert!(h.sys.jails().unwrap().is_empty());
+    assert!(h.sys.netns_list().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1465,25 +1465,30 @@ restartPolicy: { condition: any, delay: 0s }
 async fn a_restarted_agent_keeps_the_services_rules_until_it_knows_the_endpoints() {
     let mut h = Harness::new().await;
     eventually("the services' rules", || {
-        h.sys.anchor(legion_net::lb::ANCHOR).is_some()
+        h.sys
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+            .is_some()
     })
     .await;
     h.stop_agent().await;
-    let earlier = "rdr pass on re0 inet proto tcp to (re0) port 30000 -> 10.200.0.2 port 8080\n";
-    h.sys
-        .pf_load_anchor(legion_net::lb::ANCHOR, earlier)
-        .unwrap();
+    let earlier = "table inet legion_svc {\n    # earlier\n}\n";
+    h.sys.nft_apply(earlier).unwrap();
     h.hold_endpoints.store(true, Ordering::SeqCst);
     h.start_agent();
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(
-        h.sys.anchor(legion_net::lb::ANCHOR).as_deref(),
+        h.sys
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+            .as_deref(),
         Some(earlier),
         "the rules were replaced before the endpoints were known"
     );
     h.hold_endpoints.store(false, Ordering::SeqCst);
     eventually("the rules of the endpoints known", || {
-        h.sys.anchor(legion_net::lb::ANCHOR).as_deref() != Some(earlier)
+        h.sys
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+            .as_deref()
+            != Some(earlier)
     })
     .await;
 }
@@ -1522,7 +1527,7 @@ async fn a_pod_waits_until_pf_sees_bridged_traffic() {
     let mut h = Harness::new().await;
     h.rt.add_image("app:1");
     h.stop_agent().await;
-    let name = "net.link.bridge.pfil_member";
+    let name = "net.bridge.bridge-nf-call-iptables";
     h.sys.sysctl_set(name, "0").unwrap();
     h.sys.fail_next(&format!("sysctl {name}"));
     h.start_agent();
@@ -1537,7 +1542,7 @@ async fn a_pod_waits_until_pf_sees_bridged_traffic() {
 async fn the_agent_stops_promptly_while_a_pod_waits_for_its_guard() {
     let mut h = Harness::new().await;
     h.rt.add_image("app:1");
-    h.sys.break_anchor(legion_net::policy::ANCHOR, true);
+    h.sys.fail_nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE);
     let key = h
         .task("app-1", r#"containers: [{ name: app, image: "app:1" }]"#)
         .await;

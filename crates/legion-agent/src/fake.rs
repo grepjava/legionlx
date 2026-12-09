@@ -815,10 +815,18 @@ impl Runtime for FakeRuntime {
                 None
             }
         };
-        let policy = self
-            .sys
-            .anchor(legion_net::policy::ANCHOR)
-            .unwrap_or_default();
+        let policy = format!(
+            "{}\n{}",
+            self.sys
+                .nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE)
+                .unwrap_or_default(),
+            self.sys
+                .nft_table(
+                    legion_net::policy::ANTISPOOF_FAMILY,
+                    legion_net::policy::ANTISPOOF_TABLE
+                )
+                .unwrap_or_default(),
+        );
         s.policy_at_start.insert(c.spec.name.clone(), policy);
         let c = s.containers.get_mut(id).expect("exists");
         c.running = true;

@@ -1,25 +1,22 @@
-//! [`Shell`] against FreeBSD itself. Ignored by default; all need root.
+//! [`Shell`] against Linux itself. Ignored by default; all need root (or an
+//! isolated network namespace for networking tests).
 //!
-//! `network_and_pf` changes interfaces, routes and pf, so it refuses to run
-//! outside a VNET jail. Run it in a throwaway one:
+//! `network_and_nft` creates a throwaway bridge, named netns, veth pair,
+//! routes, floating VIP, and nftables table. Run it inside an isolated network
+//! namespace (or dedicated test VM):
 //!
 //! ```sh
-//! jail -c name=lsys path=/ vnet persist children.max=4 allow.raw_sockets
-//! jexec lsys target/debug/deps/live-<hash> --ignored network_and_pf
-//! jail -r lsys
+//! unshare -m -n cargo test -p legion-sys --test live -- --ignored network_and_nft
 //! ```
 //!
-//! `carp_virtual_hosts` runs in one too, with `carp` loaded on the host
-//! first, as a jail may not load it.
-//!
-//! `rctl_on_child_jail` and `jail_memory` run on the host (rctl is not
-//! available in jails); they only touch jails they create. `zfs_datasets` runs when
-//! `LEGION_SYS_ZFS_ROOT` names a dataset it may create children under.
+//! `zfs_datasets` runs when `LEGION_SYS_ZFS_ROOT` names a dataset it may create
+//! children under. `network_storage` runs when `LEGION_SYS_NFS` and
+//! `LEGION_SYS_ISCSI` are set.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::process::Command;
 
-use legion_sys::{Carp, CarpState, Destination, IfConfig, Ipv4Net, RctlRule, Resource, Shell, Sys};
+use legion_sys::{CgroupLimits, Destination, IfConfig, Ipv4Net, Shell, Sys};
 
 fn sh(cmd: &str) -> String {
     let out = Command::new("/bin/sh").args(["-c", cmd]).output().unwrap();
@@ -31,35 +28,25 @@ fn sh(cmd: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn jailed() -> bool {
-    sh("sysctl -n security.jail.jailed").trim() == "1"
-}
-
 #[test]
-#[ignore = "needs root inside a throwaway VNET jail"]
-fn network_and_pf() {
-    assert!(
-        jailed(),
-        "refusing to change the host's network; run inside a VNET jail"
-    );
+#[ignore = "needs root (run in an isolated netns or test VM)"]
+fn network_and_nft() {
     let sys = Shell::new();
-    let pod = format!("lsyspod{}", std::process::id());
+    let pid = std::process::id();
+    let pod = format!("lsyspod{pid}");
+    let br = format!("lsysbr{}", pid % 1000);
+    let host_veth = format!("ls{}a", pid % 10000);
+    let peer_veth = format!("ls{}b", pid % 10000);
+    let table = format!("lsys_nft_{pid}");
 
-    sys.bridge_create("lsys0").unwrap();
+    sys.bridge_create(&br).unwrap();
     assert!(
-        sys.bridge_create("lsys0").is_err(),
+        sys.bridge_create(&br).is_err(),
         "a second bridge with the same name"
-    );
-    assert!(
-        !sys.interfaces(None)
-            .unwrap()
-            .iter()
-            .any(|i| i.starts_with("bridge")),
-        "the failed attempt leaves no bridge behind"
     );
     sys.interface_configure(
         None,
-        "lsys0",
+        &br,
         &IfConfig {
             addr: Some("10.200.3.1/24".parse().unwrap()),
             addr6: Some("fd00:10:200:3::1/64".parse().unwrap()),
@@ -69,27 +56,13 @@ fn network_and_pf() {
     )
     .unwrap();
 
-    sh(&format!("jail -c name={pod} path=/ vnet persist"));
-    let jail = sys
-        .jails()
-        .unwrap()
-        .into_iter()
-        .find(|j| j.name == pod)
-        .expect("pod jail listed");
-    assert_eq!(jail.vnet, "new");
-    sys.jail_set(&pod, &[("children.max", "2")]).unwrap();
-    let jail = sys
-        .jails()
-        .unwrap()
-        .into_iter()
-        .find(|j| j.name == pod)
-        .unwrap();
-    assert_eq!(jail.children_max, 2);
+    sys.netns_create(&pod).unwrap();
+    assert!(sys.netns_list().unwrap().contains(&pod));
 
-    let pair = sys.epair_create().unwrap();
+    sys.veth_create(&host_veth, &peer_veth).unwrap();
     sys.interface_configure(
         None,
-        &pair.a,
+        &host_veth,
         &IfConfig {
             mtu: Some(1420),
             up: true,
@@ -97,13 +70,19 @@ fn network_and_pf() {
         },
     )
     .unwrap();
-    sys.bridge_add_member("lsys0", &pair.a).unwrap();
-    sys.interface_move(&pair.b, &pod).unwrap();
-    assert!(!sys.interfaces(None).unwrap().contains(&pair.b));
-    assert!(sys.interfaces(Some(&pod)).unwrap().contains(&pair.b));
+    sys.bridge_add_member(&br, &host_veth).unwrap();
+    sys.interface_move(&peer_veth, &pod).unwrap();
+    sys.interface_rename_in(Some(&pod), &peer_veth, "eth0")
+        .unwrap();
+    assert!(!sys.interfaces(None).unwrap().contains(&peer_veth));
+    assert!(
+        sys.interfaces(Some(&pod))
+            .unwrap()
+            .contains(&"eth0".to_owned())
+    );
     sys.interface_configure(
         Some(&pod),
-        "lo0",
+        "lo",
         &IfConfig {
             up: true,
             ..Default::default()
@@ -112,7 +91,7 @@ fn network_and_pf() {
     .unwrap();
     sys.interface_configure(
         Some(&pod),
-        &pair.b,
+        "eth0",
         &IfConfig {
             addr: Some("10.200.3.17/24".parse().unwrap()),
             addr6: Some("fd00:10:200:3::11/64".parse().unwrap()),
@@ -133,183 +112,83 @@ fn network_and_pf() {
         "fd00:10:200:3::1".parse().unwrap(),
     )
     .unwrap();
-    sh("ping -c1 -t2 10.200.3.17");
-    sh(&format!("jexec {pod} ping -c1 -t2 10.200.3.1"));
-    // IPv6 at once: no address is still tentative.
-    sh("ping -6 -c1 -t2 fd00:10:200:3::11");
-    sh(&format!("jexec {pod} ping -6 -c1 -t2 fd00:10:200:3::1"));
-    let routes = sh(&format!("jexec {pod} route -n get -inet6 default"));
-    assert!(routes.contains("gateway: fd00:10:200:3::1"), "{routes}");
+    sh("ping -c1 -W2 10.200.3.17");
+    sh(&format!("ip netns exec {pod} ping -c1 -W2 10.200.3.1"));
+    sh("ping -6 -c1 -W2 fd00:10:200:3::11");
+    sh(&format!(
+        "ip netns exec {pod} ping -6 -c1 -W2 fd00:10:200:3::1"
+    ));
 
     // A network route on the host side, through the pod.
     let net = Destination::Net("10.250.0.0/16".parse::<Ipv4Net>().unwrap());
     sys.route_add(None, net, Ipv4Addr::new(10, 200, 3, 17).into())
         .unwrap();
-    assert!(sh("route -n get 10.250.1.1").contains("gateway: 10.200.3.17"));
+    assert!(sh("ip -4 route get 10.250.1.1").contains("via 10.200.3.17"));
     sys.route_delete(None, net).unwrap();
 
-    // pf: an anchor with a table, replaced and emptied.
-    sh("pfctl -e 2>/dev/null || true");
-    sh("echo 'anchor \"legion/*\"' | pfctl -f -");
-    sys.pf_load_anchor("legion/svc", "pass in quick on lsys0 from <svc_test>\n")
+    // Floating VIP on the bridge.
+    let vip = Ipv4Addr::new(10, 200, 3, 250);
+    sys.vip_add(&br, vip).unwrap();
+    assert!(sys.vip_has(&br, vip).unwrap());
+    sys.vip_remove(&br, vip).unwrap();
+    assert!(!sys.vip_has(&br, vip).unwrap());
+
+    // nftables: a table with a set, updated and deleted.
+    sys.nft_apply(&format!(
+        "add table inet {table}\n\
+         flush table inet {table}\n\
+         table inet {table} {{\n\
+           set svc_test {{\n\
+             type ipv4_addr\n\
+             elements = {{ 10.200.3.17, 10.200.3.18 }}\n\
+           }}\n\
+           chain input {{\n\
+             type filter hook input priority 0; policy accept;\n\
+             ip saddr @svc_test accept\n\
+           }}\n\
+         }}\n"
+    ))
+    .unwrap();
+    let listed = sys.nft_list_table("inet", &table).unwrap();
+    assert!(listed.contains("10.200.3.17"), "{listed}");
+    sys.nft_replace_set("inet", &table, "svc_test", &["10.200.3.17".into()])
         .unwrap();
-    let ips: [IpAddr; 3] = [
-        Ipv4Addr::new(10, 200, 3, 17).into(),
-        Ipv4Addr::new(10, 200, 3, 18).into(),
-        "fd00:10:200:3::11".parse().unwrap(),
-    ];
-    sys.pf_table_replace("legion/svc", "svc_test", &ips)
-        .unwrap();
-    assert_eq!(sys.pf_table_show("legion/svc", "svc_test").unwrap(), ips);
-    sys.pf_table_replace("legion/svc", "svc_test", &ips[..1])
-        .unwrap();
-    assert_eq!(
-        sys.pf_table_show("legion/svc", "svc_test").unwrap(),
-        ips[..1]
-    );
-    assert!(
-        sys.pf_table_show("legion/svc", "missing")
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        sys.pf_load_anchor("legion/svc", "this is not pf\n")
-            .is_err()
-    );
-    sys.pf_flush_anchor("legion/svc").unwrap();
-    assert!(
-        sys.pf_table_show("legion/svc", "svc_test")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(sys.nft_apply("this is not nft\n").is_err());
+    sys.nft_delete_table("inet", &table).unwrap();
+    assert!(sys.nft_list_table("inet", &table).unwrap().is_empty());
 
-    // Removing the jail returns the b end; destroying a removes both.
-    sh(&format!("jail -r {pod}"));
-    assert!(sys.interfaces(None).unwrap().contains(&pair.b));
-    sys.interface_destroy(&pair.a).unwrap();
-    let left = sys.interfaces(None).unwrap();
-    assert!(
-        !left.contains(&pair.a) && !left.contains(&pair.b),
-        "{left:?}"
-    );
-    sys.interface_destroy("lsys0").unwrap();
-    assert!(sys.interface_destroy("lsys0").is_err());
-}
-
-/// A virtual host's address replaced, moved and removed on a real
-/// interface: nothing of the old one stays, in the address or the host.
-#[test]
-#[ignore = "needs root inside a throwaway VNET jail, carp loaded"]
-fn carp_virtual_hosts() {
-    assert!(
-        jailed(),
-        "refusing to change the host's network; run inside a VNET jail"
-    );
-    let sys = Shell::new();
-    let a = sh("ifconfig epair create").trim().to_owned();
-    let b = format!("{}b", a.trim_end_matches('a'));
-    sh(&format!(
-        "ifconfig {b} up && ifconfig {a} inet 10.79.0.1/24 up"
-    ));
-    let first = Ipv4Addr::new(10, 79, 0, 100);
-    let second = Ipv4Addr::new(10, 79, 0, 101);
-    let carp = |vhid, addr, password: &str| Carp {
-        vhid,
-        addr,
-        password: password.to_owned(),
-        advskew: 0,
-    };
-    let shown = || sh(&format!("ifconfig {a}"));
-    let has = |addr: Ipv4Addr, vhid: u8| {
-        shown()
-            .lines()
-            .any(|l| l.contains(&format!("inet {addr} ")) && l.contains(&format!("vhid {vhid}")))
-    };
-    let master = Some(CarpState::Master);
-
-    sys.carp_set(&a, &carp(7, first, "one"), master).unwrap();
-    // A new virtual host is a backup until it hears no master.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while sys.carp_state(&a, 7).unwrap() != master {
-        assert!(std::time::Instant::now() < deadline, "{}", shown());
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(has(first, 7), "{}", shown());
-
-    // Again, with another password: still the one address.
-    sys.carp_set(&a, &carp(7, first, "two"), None).unwrap();
-    assert_eq!(shown().matches(&format!("inet {first} ")).count(), 1);
-
-    // Another address on the same virtual host replaces it.
-    sys.carp_set(&a, &carp(7, second, "two"), master).unwrap();
-    assert!(has(second, 7), "{}", shown());
-    assert!(!shown().contains(&format!("inet {first} ")), "{}", shown());
-
-    // Moved to another virtual host, the first goes with its last address.
-    sys.carp_set(&a, &carp(8, second, "two"), master).unwrap();
-    assert!(has(second, 8), "{}", shown());
-    assert_eq!(sys.carp_state(&a, 7).unwrap(), None, "{}", shown());
-
-    // Removed, nothing is left, and removing again is fine.
-    sys.carp_remove(&a, second).unwrap();
-    assert_eq!(sys.carp_state(&a, 8).unwrap(), None, "{}", shown());
-    assert!(!shown().contains("vhid"), "{}", shown());
-    sys.carp_remove(&a, second).unwrap();
-    sh(&format!("ifconfig {a} destroy"));
+    // Teardown.
+    sys.netns_delete(&pod).unwrap();
+    let _ = sys.interface_destroy(&host_veth);
+    sys.interface_destroy(&br).unwrap();
+    assert!(sys.interface_destroy(&br).is_err());
 }
 
 #[test]
-#[ignore = "needs root on the host"]
-fn rctl_on_child_jail() {
-    assert!(!jailed(), "rctl is only available on the host");
+#[ignore = "needs root on a Linux host with cgroups v2"]
+fn cgroups_v2_limits_and_usage() {
     let sys = Shell::new();
-    let parent = format!("lsysrctl{}", std::process::id());
-    let child = format!("{parent}.c1");
-    sh(&format!(
-        "jail -c name={parent} path=/ persist children.max=1"
-    ));
-    sh(&format!("jexec {parent} jail -c name=c1 path=/ persist"));
-
-    for (resource, amount) in [
-        (Resource::MemoryUse, 512 << 20),
-        (Resource::MaxProc, 50),
-        (Resource::Pcpu, 50),
-    ] {
-        sys.rctl_add(&RctlRule {
-            jail: child.clone(),
-            resource,
-            amount,
-        })
-        .unwrap();
-    }
-    let rules = sh(&format!("rctl jail:{child}"));
+    let ctrls = sys.cgroup_controllers().unwrap();
     assert!(
-        rules.contains(&format!("jail:{child}:memoryuse:sigkill=536870912/process")),
-        "{rules}"
+        ctrls.iter().any(|c| c == "memory") && ctrls.iter().any(|c| c == "pids"),
+        "{ctrls:?}"
     );
-    assert!(
-        rules.contains(&format!("jail:{child}:maxproc:deny=50")),
-        "{rules}"
-    );
-    assert!(
-        rules.contains(&format!("jail:{child}:pcpu:deny=50")),
-        "{rules}"
-    );
-
-    let usage = sys.rctl_usage(&child).unwrap();
-    assert!(
-        usage.contains_key("memoryuse") && usage.contains_key("maxproc"),
-        "{usage:?}"
-    );
-
-    sys.rctl_remove_jail(&child).unwrap();
-    assert!(sh(&format!("rctl jail:{child}")).trim().is_empty());
-    sys.rctl_remove_jail(&child).unwrap(); // nothing left: still fine
-
-    sh(&format!("jexec {parent} jail -r c1"));
-    sh(&format!("jail -r {parent}"));
+    let cg = format!("legion_live_test_{}", std::process::id());
+    sys.cgroup_set_limits(
+        &cg,
+        &CgroupLimits {
+            memory_max: Some(64 << 20),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+            pids_max: Some(64),
+            cpuset_cpus: None,
+        },
+    )
+    .unwrap();
+    let usage = sys.cgroup_usage(&cg).unwrap();
+    assert_eq!(usage.pids_current, 0);
+    sys.cgroup_remove(&cg).unwrap();
 }
-
 
 #[test]
 #[ignore = "needs root and LEGION_SYS_ZFS_ROOT"]
@@ -404,8 +283,8 @@ fn zfs_datasets() {
 
 /// Network storage against servers set up beforehand, which it only
 /// mounts, writes to and lets go of: `LEGION_SYS_NFS` names an export
-/// (`server:/path`, NFSv3) and `LEGION_SYS_ISCSI` a target holding UFS on
-/// LUN 0 (`portal target`); iscsid must run.
+/// (`server:/path`) and `LEGION_SYS_ISCSI` a target holding ext4 on
+/// LUN 0 (`portal target`); open-iscsi `iscsid` must run.
 #[test]
 #[ignore = "needs root, LEGION_SYS_NFS and LEGION_SYS_ISCSI"]
 fn network_storage() {
@@ -417,13 +296,13 @@ fn network_storage() {
     }
     let sys = Shell::new();
     let dir = std::env::temp_dir().join(format!("lsysnet{}", std::process::id()));
-    let (nfs_dir, ufs_dir) = (dir.join("nfs"), dir.join("ufs"));
+    let (nfs_dir, blk_dir) = (dir.join("nfs"), dir.join("blk"));
     std::fs::create_dir_all(&nfs_dir).unwrap();
-    std::fs::create_dir_all(&ufs_dir).unwrap();
-    let (nfs_path, ufs_path) = (nfs_dir.to_str().unwrap(), ufs_dir.to_str().unwrap());
+    std::fs::create_dir_all(&blk_dir).unwrap();
+    let (nfs_path, blk_path) = (nfs_dir.to_str().unwrap(), blk_dir.to_str().unwrap());
 
     if let Ok(export) = std::env::var("LEGION_SYS_NFS") {
-        sys.mount_fs("nfs", &export, nfs_path, "nfsv3").unwrap();
+        sys.mount_fs("nfs", &export, nfs_path, "").unwrap();
         assert!(sys.mounts(nfs_path).unwrap().contains(&nfs_path.to_owned()));
         let file = nfs_dir.join(format!("legion-{}", std::process::id()));
         std::fs::write(&file, "over nfs").unwrap();
@@ -435,13 +314,11 @@ fn network_storage() {
 
     if let Ok(spec) = std::env::var("LEGION_SYS_ISCSI") {
         let (portal, target) = spec.split_once(' ').expect("portal target");
-        sys.kld_load("iscsi").unwrap();
         sys.iscsi_attach(portal, target).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let device = loop {
             let s = sys.iscsi_sessions().unwrap();
             let s = s.iter().find(|s| s.target == target).expect("a session");
-            // Named by the session a moment before devfs has it.
             if s.connected()
                 && let Some(d) = s.device(0)
                 && std::path::Path::new(&format!("/dev/{d}")).exists()
@@ -451,12 +328,12 @@ fn network_storage() {
             assert!(std::time::Instant::now() < deadline, "{s:?}");
             std::thread::sleep(std::time::Duration::from_millis(250));
         };
-        assert_eq!(sys.fs_type(&device).unwrap().as_deref(), Some("ufs"));
-        sys.mount_fs("ufs", &device, ufs_path, "").unwrap();
-        let file = ufs_dir.join("legion");
+        let fs = sys.fs_type(&device).unwrap().expect("filesystem on lun");
+        sys.mount_fs(&fs, &device, blk_path, "").unwrap();
+        let file = blk_dir.join("legion");
         std::fs::write(&file, "on the lun").unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "on the lun");
-        sys.unmount(ufs_path).unwrap();
+        sys.unmount(blk_path).unwrap();
         sys.iscsi_detach(target).unwrap();
         sys.iscsi_detach(target).unwrap(); // gone: fine
         assert!(

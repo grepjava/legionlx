@@ -175,11 +175,10 @@ enum Command {
         /// registry (e.g. `24h`; `0s` disables automatic GC).
         #[arg(long, default_value = "24h")]
         registry_gc_interval: legion_api::quantity::Duration,
-        /// Managers: a floating address for the API, held by one manager at
-        /// a time (the leader when it can) with CARP on --vip-interface.
-        /// Every manager on the link sets the same address, vhid and
-        /// password; listen on 0.0.0.0 so the API answers on it.
-        #[arg(long, requires_all = ["vip_interface", "vip_password_file"])]
+        /// Managers: a floating address for the API, held by the Raft leader
+        /// on --vip-interface (assigned as /32 with gratuitous ARP). Listen on
+        /// 0.0.0.0 so the API answers on it.
+        #[arg(long, requires = "vip_interface")]
         vip: Option<std::net::Ipv4Addr>,
         #[arg(long)]
         vip_interface: Option<String>,
@@ -1626,12 +1625,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
             audit_retention_days,
             audit_max_events,
         } => {
-            let vip = match (vip, vip_interface, vip_password_file) {
-                (Some(addr), Some(interface), Some(file)) => {
-                    let password = std::fs::read_to_string(&file)
-                        .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?
-                        .trim()
-                        .to_owned();
+            let vip = match (vip, vip_interface) {
+                (Some(addr), Some(interface)) => {
+                    let password = match vip_password_file {
+                        Some(file) => std::fs::read_to_string(&file)
+                            .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?
+                            .trim()
+                            .to_owned(),
+                        None => String::new(),
+                    };
                     Some(legion_manager::vip::VipConfig {
                         interface,
                         vhid: vip_vhid,

@@ -1,23 +1,17 @@
-//! [`Sys`] in memory, for tests of the agent. It models what the agent
-//! relies on: interfaces live in one network stack at a time and return to
-//! the host when their jail goes away; WireGuard interfaces, rctl rules, pf
-//! anchors and tables, and datasets and mounts are kept as given. Keys are
-//! made up: a public key is `pub:` and the private one. Failures mirror the real tools'
-//! (missing interface, missing jail, existing dataset, unmounting what is
-//! not mounted).
-//!
-//! Tests that fake a runtime add jails with
-//! [`FakeSys::add_jail`] and remove them with [`FakeSys::remove_jail`], as
-//! a runtime does through [`Sys::jail_create`] and [`Sys::jail_remove`].
+//! [`Sys`] in memory, for tests of the agent and networking layers. It models
+//! Linux network namespaces, veth pairs, bridges, routes, WireGuard, floating
+//! VIPs, cgroups v2, nftables, conntrack, OpenZFS datasets/zvols, mounts, and
+//! iSCSI sessions. Keys are made up (`pub:<key>`). Failures mirror the real
+//! tools' (missing interface, missing netns, existing dataset, unmounting what
+//! is not mounted).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::{
-    Carp, CarpState, CgroupLimits, CgroupUsage, Dataset, DatasetSpace, Destination, Epair, Error,
-    IfConfig, Ipv6Net, IscsiSession, Jail, KldState, PfConn, PfState, PoolIo,
-    RctlRule, Result, Sys, WgPeer,
+    CgroupLimits, CgroupUsage, Conn, Dataset, DatasetSpace, Destination, Error, IfConfig,
+    IscsiSession, KldState, PoolIo, Result, Sys, WgPeer,
 };
 
 #[derive(Debug, Default)]
@@ -28,14 +22,14 @@ pub struct FakeSys {
 /// One interface as the fake sees it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FakeInterface {
-    /// The jail whose network stack holds it; `None` for the host.
-    pub jail: Option<String>,
+    /// The network namespace that holds it; `None` for the host.
+    pub netns: Option<String>,
     pub config: IfConfig,
     /// Bridge members, for a bridge.
     pub members: Vec<String>,
-    /// The other end, for an epair.
-    pub peer: Option<String>,
-    /// Its Ethernet address, for a bridge or an epair end.
+    /// The other end, for a veth pair: `(netns, name)`.
+    pub peer: Option<(Option<String>, String)>,
+    /// Its Ethernet address, for a bridge or a veth end.
     pub ether: Option<String>,
 }
 
@@ -55,22 +49,13 @@ struct State {
     no_mountpoint: BTreeSet<String>,
     /// Modules with no file to load them from; any other can be loaded.
     no_module: BTreeSet<String>,
-    next_jid: u32,
-    next_epair: u32,
     next_ether: u32,
-    jails: BTreeMap<String, Jail>,
-    /// Parameters set with `jail -m`, by jail name.
-    jail_params: BTreeMap<String, BTreeMap<String, String>>,
-    interfaces: BTreeMap<String, FakeInterface>,
+    interfaces: BTreeMap<(Option<String>, String), FakeInterface>,
     routes: BTreeMap<Option<String>, BTreeMap<Destination, IpAddr>>,
     /// Routes out of an interface, by stack and destination.
     interface_routes: BTreeMap<Option<String>, BTreeMap<Destination, String>>,
     next_key: u32,
     wireguard: BTreeMap<String, FakeWireGuard>,
-    rctl: Vec<RctlRule>,
-    usage: BTreeMap<String, BTreeMap<String, u64>>,
-    anchors: BTreeMap<String, String>,
-    tables: BTreeMap<(String, String), Vec<IpAddr>>,
     datasets: BTreeMap<String, Dataset>,
     /// Properties set beyond those `Dataset` holds (`sharenfs`), and each
     /// ZFS volume's size (`volsize`), by dataset and name.
@@ -111,15 +96,9 @@ struct State {
     ran: Vec<String>,
     /// What each program run got on its standard input, in order.
     ran_input: Vec<String>,
-    /// devfs links: path, target. They go with their devfs's unmount.
-    links: BTreeMap<String, String>,
     default_interface: Option<String>,
     sysctls: BTreeMap<String, String>,
-    main_rules: String,
-    states: Vec<PfState>,
-    connections: Vec<PfConn>,
-    /// CARP virtual hosts by interface and vhid, with their state.
-    carp: BTreeMap<(String, u8), (Carp, CarpState)>,
+    connections: Vec<Conn>,
     /// Commands that fail once, the next time they run.
     failing: BTreeSet<String>,
     /// Datasets the next resumed receive into finds still held by a
@@ -134,10 +113,6 @@ struct State {
     /// Mount points something still holds (a dying jail its root): a
     /// dataset mounted there is busy until the path is unmounted, by force.
     held: BTreeSet<String>,
-    /// Address selection policies added to jails' VNETs.
-    addr_policies: BTreeMap<String, Vec<(Ipv6Net, u32, u32)>>,
-    /// Anchors whose loads fail until told otherwise.
-    broken_anchors: BTreeSet<String>,
     /// What jails' processes use, as set.
     kills: Vec<u32>,
     /// Named Linux network namespaces.
@@ -158,6 +133,12 @@ struct State {
     nft_sets: BTreeMap<(String, String, String), Vec<String>>,
     /// Extra mocked program stdout by exact program name (e.g. `crun`, `nft`).
     program_outputs: BTreeMap<String, String>,
+    /// nftables `(family, table)` keys whose `nft_apply` fails until fixed.
+    broken_nft_tables: BTreeSet<(String, String)>,
+    /// Floating `/32` VIPs assigned on each host interface.
+    vips: BTreeMap<String, BTreeSet<Ipv4Addr>>,
+    /// IP addresses whose conntrack entries were deleted via `conntrack_delete_ip`.
+    conntrack_killed: Vec<IpAddr>,
 }
 
 impl State {
@@ -191,7 +172,6 @@ impl FakeSys {
         let sys = Self::default();
         {
             let mut s = sys.state();
-            s.sysctls.insert("kern.racct.enable".into(), "1".into());
             s.sysctls.insert("net.ipv4.ip_forward".into(), "1".into());
             s.sysctls
                 .insert("net.bridge.bridge-nf-call-iptables".into(), "1".into());
@@ -360,90 +340,9 @@ must destroy them to overwrite it"
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Creates a jail, as a runtime does for a container. A child's `name` is
-    /// `<parent>.<child>`.
-    pub fn add_jail(&self, name: &str, vnet: bool) -> u32 {
-        let mut s = self.state();
-        s.next_jid += 1;
-        let jid = s.next_jid;
-        let parent = match name.rsplit_once('.') {
-            Some((p, _)) => {
-                let parent = s.jails.get_mut(p).expect("parent jail exists");
-                parent.children_cur += 1;
-                parent.jid
-            }
-            None => 0,
-        };
-        s.jails.insert(
-            name.to_owned(),
-            Jail {
-                jid,
-                name: name.to_owned(),
-                vnet: if vnet { "new" } else { "inherit" }.to_owned(),
-                children_max: 0,
-                children_cur: 0,
-                parent,
-            },
-        );
-        jid
-    }
-
-    /// Removes a jail and its children. Interfaces in their network stacks
-    /// return to the host, unconfigured, as the kernel does.
-    pub fn remove_jail(&self, name: &str) {
-        let mut s = self.state();
-        let prefix = format!("{name}.");
-        let gone: Vec<String> = s
-            .jails
-            .keys()
-            .filter(|j| *j == name || j.starts_with(&prefix))
-            .cloned()
-            .collect();
-        if let Some((p, _)) = name.rsplit_once('.')
-            && let Some(parent) = s.jails.get_mut(p)
-        {
-            parent.children_cur = parent.children_cur.saturating_sub(1);
-        }
-        for j in &gone {
-            s.jails.remove(j);
-            s.jail_params.remove(j);
-            s.routes.remove(&Some(j.clone()));
-        }
-        for i in s.interfaces.values_mut() {
-            if i.jail.as_ref().is_some_and(|j| gone.contains(j)) {
-                i.jail = None;
-                i.config = IfConfig::default();
-            }
-        }
-    }
-
-    /// The CARP virtual host `vhid` on `interface`, with its state.
-    pub fn carp(&self, interface: &str, vhid: u8) -> Option<(Carp, CarpState)> {
-        self.state()
-            .carp
-            .get(&(interface.to_owned(), vhid))
-            .cloned()
-    }
-
-    /// Changes a virtual host's state, as CARP advertisements on the link
-    /// would.
-    pub fn set_carp_state(&self, interface: &str, vhid: u8, state: CarpState) {
-        if let Some(c) = self.state().carp.get_mut(&(interface.to_owned(), vhid)) {
-            c.1 = state;
-        }
-    }
-
     /// The processes killed so far, in order.
     pub fn kills(&self) -> Vec<u32> {
         self.state().kills.clone()
-    }
-
-    /// Sets what [`Sys::rctl_usage`] reports for a jail.
-    pub fn set_usage(&self, jail: &str, usage: &[(&str, u64)]) {
-        self.state().usage.insert(
-            jail.to_owned(),
-            usage.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
-        );
     }
 
     /// Sets what [`Sys::zfs_space`] reports for `dataset` (`used`, `avail`).
@@ -465,7 +364,46 @@ must destroy them to overwrite it"
     }
 
     pub fn interface(&self, name: &str) -> Option<FakeInterface> {
-        self.state().interfaces.get(name).cloned()
+        let s = self.state();
+        s.interfaces
+            .get(&(None, name.to_owned()))
+            .or_else(|| s.interfaces.iter().find(|((_, n), _)| n == name).map(|(_, v)| v))
+            .cloned()
+    }
+
+    pub fn interface_in(&self, netns: Option<&str>, name: &str) -> Option<FakeInterface> {
+        self.state()
+            .interfaces
+            .get(&(netns.map(str::to_owned), name.to_owned()))
+            .cloned()
+    }
+
+    pub fn fail_nft_table(&self, family: &str, table: &str) {
+        self.state()
+            .broken_nft_tables
+            .insert((family.to_owned(), table.to_owned()));
+    }
+
+    pub fn fix_nft_table(&self, family: &str, table: &str) {
+        self.state()
+            .broken_nft_tables
+            .remove(&(family.to_owned(), table.to_owned()));
+    }
+
+    pub fn set_conntrack(&self, connections: Vec<Conn>) {
+        self.state().connections = connections;
+    }
+
+    pub fn conntrack_killed(&self) -> Vec<IpAddr> {
+        self.state().conntrack_killed.clone()
+    }
+
+    pub fn vips(&self, interface: &str) -> BTreeSet<Ipv4Addr> {
+        self.state()
+            .vips
+            .get(interface)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn routes(&self, jail: Option<&str>) -> BTreeMap<Destination, IpAddr> {
@@ -494,14 +432,6 @@ must destroy them to overwrite it"
         if let Some(wg) = self.state().wireguard.get_mut(name) {
             wg.peers.insert(peer.public_key.clone(), peer);
         }
-    }
-
-    pub fn rctl_rules(&self) -> Vec<RctlRule> {
-        self.state().rctl.clone()
-    }
-
-    pub fn anchor(&self, anchor: &str) -> Option<String> {
-        self.state().anchors.get(anchor).cloned()
     }
 
     /// A module this host has no file for.
@@ -542,9 +472,9 @@ must destroy them to overwrite it"
         let mut s = self.state();
         s.default_interface = Some(name.to_owned());
         s.interfaces
-            .entry(name.to_owned())
+            .entry((None, name.to_owned()))
             .or_insert_with(|| FakeInterface {
-                jail: None,
+                netns: None,
                 config: IfConfig::default(),
                 members: Vec::new(),
                 peer: None,
@@ -554,24 +484,6 @@ must destroy them to overwrite it"
 
     pub fn sysctl(&self, name: &str) -> Option<String> {
         self.state().sysctls.get(name).cloned()
-    }
-
-    /// What `pfctl -sn` and `-sr` would print for the main ruleset.
-    pub fn set_main_rules(&self, rules: &str) {
-        self.state().main_rules = rules.to_owned();
-    }
-
-    pub fn add_state(&self, state: PfState) {
-        self.state().states.push(state);
-    }
-
-    /// What `pfctl -ss` lists from now on.
-    pub fn set_connections(&self, connections: Vec<PfConn>) {
-        self.state().connections = connections;
-    }
-
-    pub fn states(&self) -> Vec<PfState> {
-        self.state().states.clone()
     }
 
     /// Makes `command` fail the next time it runs. Only some honour it:
@@ -626,32 +538,9 @@ must destroy them to overwrite it"
         self.state().held.insert(path.to_owned());
     }
 
-    /// The address selection policies [`Sys::addr_policy_add`] gave `jail`.
-    pub fn addr_policies(&self, jail: &str) -> Vec<(Ipv6Net, u32, u32)> {
-        self.state()
-            .addr_policies
-            .get(jail)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Makes loading `anchor` fail from now on, or work again.
-    pub fn break_anchor(&self, anchor: &str, broken: bool) {
-        let mut s = self.state();
-        if broken {
-            s.broken_anchors.insert(anchor.to_owned());
-        } else {
-            s.broken_anchors.remove(anchor);
-        }
-    }
-
     /// tmpfs mount points and their sizes.
     pub fn tmpfs_mounts(&self) -> BTreeMap<String, Option<u64>> {
         self.state().mounts.clone()
-    }
-
-    pub fn devfs_links(&self) -> BTreeMap<String, String> {
-        self.state().links.clone()
     }
 
     /// What [`Sys::mount_fs`] mounted at `path`: `<fstype> <source>`.
@@ -728,10 +617,10 @@ fn wg_mut<'a>(s: &'a mut State, name: &str) -> Result<&'a mut FakeWireGuard> {
 }
 
 impl State {
-    fn check_jail(&self, command: &str, jail: Option<&str>) -> Result<()> {
-        match jail {
-            Some(j) if !self.jails.contains_key(j) && !self.netns.contains(j) => {
-                Err(fail(command, format!("namespace \"{j}\" not found")))
+    fn check_netns(&self, command: &str, netns: Option<&str>) -> Result<()> {
+        match netns {
+            Some(ns) if !self.netns.contains(ns) => {
+                Err(fail(command, format!("namespace \"{ns}\" not found")))
             }
             _ => Ok(()),
         }
@@ -752,44 +641,8 @@ impl State {
         name: &str,
     ) -> Result<&mut FakeInterface> {
         self.interfaces
-            .get_mut(name)
-            .filter(|i| i.jail.as_deref() == jail)
+            .get_mut(&(jail.map(str::to_owned), name.to_owned()))
             .ok_or_else(|| fail(command, format!("interface {name} does not exist")))
-    }
-}
-
-impl FakeSys {
-    /// The jail parameters the fake takes, each with a value the kernel takes
-    /// too, as `tests/contract.rs` checks. Others are refused, as jail(8)
-    /// refuses them.
-    pub const JAIL_PARAMETERS: &[(&str, &str)] = &[
-        ("name", "x"),
-        ("path", "/"),
-        ("persist", ""),
-        ("host.hostname", "x"),
-        ("enforce_statfs", "2"),
-        ("vnet", ""),
-        ("ip4", "inherit"),
-        ("ip6", "inherit"),
-        ("devfs_ruleset", "4"),
-        ("children.max", "1"),
-        ("securelevel", "3"),
-        ("sysvmsg", "new"),
-        ("sysvsem", "new"),
-        ("sysvshm", "new"),
-        ("allow.chflags", "true"),
-        ("allow.mlock", "true"),
-        ("allow.raw_sockets", "true"),
-        ("allow.sysvipc", "true"),
-    ];
-
-    fn check_jail_parameters(command: &str, params: &[(&str, &str)]) -> Result<()> {
-        for (k, _) in params {
-            if !Self::JAIL_PARAMETERS.iter().any(|(known, _)| known == k) {
-                return Err(fail(command, format!("unknown parameter: {k}")));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -810,136 +663,27 @@ impl Sys for FakeSys {
         })
     }
 
-    fn jails(&self) -> Result<Vec<Jail>> {
-        Ok(self.state().jails.values().cloned().collect())
-    }
-
-    fn jail_set(&self, jail: &str, params: &[(&str, &str)]) -> Result<()> {
-        Self::check_jail_parameters("jail -m", params)?;
-        let mut s = self.state();
-        let j = s
-            .jails
-            .get_mut(jail)
-            .ok_or_else(|| fail("jail -m", format!("jail \"{jail}\" not found")))?;
-        for (k, v) in params {
-            if *k == "children.max" {
-                j.children_max = v
-                    .parse()
-                    .map_err(|_| fail("jail -m", format!("children.max: invalid {v:?}")))?;
-            }
-        }
-        let kept = s.jail_params.entry(jail.to_owned()).or_default();
-        for (k, v) in params {
-            kept.insert((*k).to_owned(), (*v).to_owned());
-        }
-        Ok(())
-    }
-
-    fn jail_create(&self, params: &[(&str, &str)]) -> Result<u32> {
-        let get = |k: &str| params.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
-        let name = get("name").ok_or_else(|| fail("jail", "no name"))?;
-        Self::check_jail_parameters("jail", params)?;
-        {
-            let s = self.state();
-            if s.jails.contains_key(name) {
-                return Err(fail("jail", format!("jail \"{name}\" already exists")));
-            }
-            if let Some((p, _)) = name.rsplit_once('.')
-                && !s.jails.contains_key(p)
-            {
-                return Err(fail("jail", format!("jail \"{p}\" not found")));
-            }
-        }
-        let vnet = matches!(get("vnet"), Some("" | "new"));
-        let jid = self.add_jail(name, vnet);
-        let mut s = self.state();
-        let recorded = s.jail_params.entry(name.to_owned()).or_default();
-        for (k, v) in params {
-            recorded.insert((*k).to_owned(), (*v).to_owned());
-        }
-        if let Some(max) = get("children.max").and_then(|m| m.parse().ok()) {
-            s.jails.get_mut(name).expect("added").children_max = max;
-        }
-        Ok(jid)
-    }
-
-    /// Kept as the jail's parameter `cpuset`, which `jail_get` reads.
-    fn jail_cpuset(&self, jid: u32, cpus: &str) -> Result<()> {
-        let mut s = self.state();
-        let name = s
-            .jails
-            .values()
-            .find(|j| j.jid == jid)
-            .map(|j| j.name.clone())
-            .ok_or_else(|| fail("cpuset", format!("jail {jid}: not found")))?;
-        s.jail_params
-            .entry(name)
-            .or_default()
-            .insert("cpuset".to_owned(), cpus.to_owned());
-        Ok(())
-    }
-
-    fn addr_policy_add(&self, jail: &str, policies: &[(Ipv6Net, u32, u32)]) -> Result<()> {
-        let mut s = self.state();
-        if !s.netns.contains(jail) && s.jails.get(jail).is_none_or(|j| j.vnet != "new") {
-            return Err(fail("ip6addrctl", format!("{jail}: not a VNET jail")));
-        }
-        s.addr_policies
-            .entry(jail.to_owned())
-            .or_default()
-            .extend_from_slice(policies);
-        Ok(())
-    }
-
-    fn jail_remove(&self, jail: &str) -> Result<()> {
-        if !self.state().jails.contains_key(jail) {
-            return Err(Error::NotFound(format!("jail {jail}")));
-        }
-        self.remove_jail(jail);
-        Ok(())
-    }
-
-    fn jail_get(&self, jail: &str, params: &[&str]) -> Result<BTreeMap<String, String>> {
-        let s = self.state();
-        if !s.jails.contains_key(jail) {
-            return Err(Error::NotFound(format!("jail {jail}")));
-        }
-        let kept = s.jail_params.get(jail);
-        params
-            .iter()
-            .map(|p| {
-                let v = kept
-                    .and_then(|k| k.get(*p))
-                    .ok_or_else(|| fail("jls", format!("{p} was never set")))?;
-                Ok(((*p).to_owned(), v.clone()))
-            })
-            .collect()
-    }
-
     fn interfaces(&self, jail: Option<&str>) -> Result<Vec<String>> {
         let s = self.state();
-        s.check_jail("ifconfig -l", jail)?;
-        Ok(std::iter::once("lo0".to_owned())
+        s.check_netns("ip link show", jail)?;
+        Ok(std::iter::once("lo".to_owned())
             .chain(
                 s.interfaces
-                    .iter()
-                    .filter(|(_, i)| i.jail.as_deref() == jail)
-                    .map(|(n, _)| n.clone()),
+                    .keys()
+                    .filter(|(ns, _)| ns.as_deref() == jail)
+                    .map(|(_, n)| n.clone()),
             )
             .collect())
     }
 
     fn bridge_create(&self, name: &str) -> Result<()> {
         let mut s = self.state();
-        if s.interfaces.contains_key(name) {
-            return Err(fail(
-                "ifconfig name",
-                "ioctl SIOCSIFNAME (set name): File exists",
-            ));
+        if s.interfaces.contains_key(&(None, name.to_owned())) {
+            return Err(fail("ip link add bridge", "File exists"));
         }
         let ether = Some(s.new_ether());
         s.interfaces.insert(
-            name.to_owned(),
+            (None, name.to_owned()),
             FakeInterface {
                 ether,
                 ..Default::default()
@@ -948,40 +692,18 @@ impl Sys for FakeSys {
         Ok(())
     }
 
-    fn epair_create(&self) -> Result<Epair> {
-        let mut s = self.state();
-        let n = s.next_epair;
-        s.next_epair += 1;
-        let pair = Epair {
-            a: format!("epair{n}a"),
-            b: format!("epair{n}b"),
-        };
-        for (me, peer) in [(&pair.a, &pair.b), (&pair.b, &pair.a)] {
-            let ether = Some(s.new_ether());
-            s.interfaces.insert(
-                me.clone(),
-                FakeInterface {
-                    peer: Some(peer.clone()),
-                    ether,
-                    ..Default::default()
-                },
-            );
-        }
-        Ok(pair)
-    }
-
     fn interface_destroy(&self, name: &str) -> Result<()> {
         let mut s = self.state();
         let peer = s
-            .interface_mut("ifconfig destroy", None, name)?
+            .interface_mut("ip link delete", None, name)?
             .peer
             .clone();
-        s.interfaces.remove(name);
+        s.interfaces.remove(&(None, name.to_owned()));
         s.wireguard.remove(name);
         for table in s.interface_routes.values_mut() {
             table.retain(|_, i| i != name);
         }
-        // Destroying either end of an epair destroys both.
+        // Destroying either end of a veth/epair destroys both.
         if let Some(peer) = peer {
             s.interfaces.remove(&peer);
         }
@@ -992,33 +714,7 @@ impl Sys for FakeSys {
     }
 
     fn interface_rename(&self, name: &str, new_name: &str) -> Result<()> {
-        let mut s = self.state();
-        if s.interfaces.contains_key(new_name) {
-            return Err(fail(
-                "ifconfig name",
-                "ioctl SIOCSIFNAME (set name): File exists",
-            ));
-        }
-        if new_name.len() > 15 {
-            return Err(fail(
-                "ifconfig name",
-                "ioctl SIOCSIFNAME (set name): Invalid argument",
-            ));
-        }
-        s.interface_mut("ifconfig name", None, name)?;
-        let i = s.interfaces.remove(name).expect("checked");
-        if let Some(peer) = &i.peer
-            && let Some(p) = s.interfaces.get_mut(peer)
-        {
-            p.peer = Some(new_name.to_owned());
-        }
-        for other in s.interfaces.values_mut() {
-            for m in other.members.iter_mut().filter(|m| *m == name) {
-                *m = new_name.to_owned();
-            }
-        }
-        s.interfaces.insert(new_name.to_owned(), i);
-        Ok(())
+        self.interface_rename_in(None, name, new_name)
     }
 
     fn bridge_add_member(&self, bridge: &str, member: &str) -> Result<()> {
@@ -1045,31 +741,34 @@ impl Sys for FakeSys {
         Ok(())
     }
 
-    fn interface_move(&self, name: &str, jail: &str) -> Result<()> {
+    fn interface_move(&self, name: &str, netns: &str) -> Result<()> {
         let mut s = self.state();
-        if !s.netns.contains(jail) {
-            match s.jails.get(jail) {
-                None => {
-                    return Err(fail(
-                        "ip link set netns",
-                        format!("namespace \"{jail}\" not found"),
-                    ));
-                }
-                Some(j) if j.vnet != "new" => {
-                    return Err(fail("ip link set netns", "Invalid argument"));
-                }
-                Some(_) => {}
-            }
+        s.check_netns("ip link set netns", Some(netns))?;
+        if s.interfaces
+            .contains_key(&(Some(netns.to_owned()), name.to_owned()))
+        {
+            return Err(fail("ip link set netns", "File exists"));
         }
-        let i = s.interface_mut("ip link set netns", None, name)?;
-        i.jail = Some(jail.to_owned());
+        s.interface_mut("ip link set netns", None, name)?;
+        let mut i = s
+            .interfaces
+            .remove(&(None, name.to_owned()))
+            .expect("checked");
+        i.netns = Some(netns.to_owned());
         i.config = IfConfig::default();
+        let new_key = (Some(netns.to_owned()), name.to_owned());
+        if let Some(peer) = &i.peer
+            && let Some(p) = s.interfaces.get_mut(peer)
+        {
+            p.peer = Some(new_key.clone());
+        }
+        s.interfaces.insert(new_key, i);
         Ok(())
     }
 
     fn interface_configure(&self, jail: Option<&str>, name: &str, config: &IfConfig) -> Result<()> {
         let mut s = self.state();
-        s.check_jail("ip addr", jail)?;
+        s.check_netns("ip addr", jail)?;
         if name == "lo0" || name == "lo" {
             return Ok(());
         }
@@ -1089,10 +788,10 @@ impl Sys for FakeSys {
 
     fn route_add(&self, jail: Option<&str>, dest: Destination, gateway: IpAddr) -> Result<()> {
         let mut s = self.state();
-        s.check_jail("route add", jail)?;
+        s.check_netns("route add", jail)?;
         // The gateway must be on a configured, attached network.
         let reachable = s.interfaces.values().any(|i| {
-            i.jail.as_deref() == jail
+            i.netns.as_deref() == jail
                 && match gateway {
                     IpAddr::V4(g) => i.config.addr.is_some_and(|a| a.contains(g)),
                     IpAddr::V6(g) => i.config.addr6.is_some_and(|a| a.contains(g)),
@@ -1111,7 +810,7 @@ impl Sys for FakeSys {
 
     fn route_delete(&self, jail: Option<&str>, dest: Destination) -> Result<()> {
         let mut s = self.state();
-        s.check_jail("route delete", jail)?;
+        s.check_netns("route delete", jail)?;
         s.routes
             .get_mut(&jail.map(str::to_owned))
             .and_then(|t| t.remove(&dest))
@@ -1126,7 +825,7 @@ impl Sys for FakeSys {
         interface: &str,
     ) -> Result<()> {
         let mut s = self.state();
-        s.check_jail("route add", jail)?;
+        s.check_netns("route add", jail)?;
         s.interface_mut("route add", jail, interface)?;
         if let Some(t) = s.routes.get_mut(&jail.map(str::to_owned)) {
             t.remove(&dest);
@@ -1135,34 +834,6 @@ impl Sys for FakeSys {
             .entry(jail.map(str::to_owned))
             .or_default()
             .insert(dest, interface.to_owned());
-        Ok(())
-    }
-
-    fn carp_set(&self, interface: &str, carp: &Carp, state: Option<CarpState>) -> Result<()> {
-        let mut s = self.state();
-        s.modules.insert("carp".into());
-        // The address leaves another virtual host it is on.
-        s.carp
-            .retain(|(i, v), (c, _)| !(i == interface && *v != carp.vhid && c.addr == carp.addr));
-        let entry = s
-            .carp
-            .entry((interface.to_owned(), carp.vhid))
-            .or_insert_with(|| (carp.clone(), CarpState::Backup));
-        entry.0 = carp.clone();
-        if let Some(state) = state.filter(|s| *s != CarpState::Init) {
-            entry.1 = state;
-        }
-        Ok(())
-    }
-
-    fn carp_state(&self, interface: &str, vhid: u8) -> Result<Option<CarpState>> {
-        Ok(self.carp(interface, vhid).map(|(_, state)| state))
-    }
-
-    fn carp_remove(&self, interface: &str, addr: Ipv4Addr) -> Result<()> {
-        self.state()
-            .carp
-            .retain(|(i, _), (c, _)| !(i == interface && c.addr == addr));
         Ok(())
     }
 
@@ -1178,11 +849,11 @@ impl Sys for FakeSys {
 
     fn wg_create(&self, name: &str) -> Result<()> {
         let mut s = self.state();
-        if s.interfaces.contains_key(name) {
-            return Err(fail("ifconfig wg create", "File exists"));
+        if s.interfaces.contains_key(&(None, name.to_owned())) {
+            return Err(fail("ip link add wireguard", "File exists"));
         }
         s.interfaces
-            .insert(name.to_owned(), FakeInterface::default());
+            .insert((None, name.to_owned()), FakeInterface::default());
         s.wireguard
             .insert(name.to_owned(), FakeWireGuard::default());
         Ok(())
@@ -1227,32 +898,6 @@ impl Sys for FakeSys {
         Ok(())
     }
 
-    fn rctl_add(&self, rule: &RctlRule) -> Result<()> {
-        let mut s = self.state();
-        if s.failing.remove("rctl -a") {
-            return Err(fail("rctl -a", "Operation not permitted"));
-        }
-        // As rctl: a rule for the jail's resource replaces its amount.
-        match s
-            .rctl
-            .iter_mut()
-            .find(|r| r.jail == rule.jail && r.resource == rule.resource)
-        {
-            Some(r) => r.amount = rule.amount,
-            None => s.rctl.push(rule.clone()),
-        }
-        Ok(())
-    }
-
-    fn rctl_remove_jail(&self, jail: &str) -> Result<()> {
-        self.state().rctl.retain(|r| r.jail != jail);
-        Ok(())
-    }
-
-    fn rctl_usage(&self, jail: &str) -> Result<BTreeMap<String, u64>> {
-        Ok(self.state().usage.get(jail).cloned().unwrap_or_default())
-    }
-
     fn kill(&self, pid: u32) -> Result<()> {
         self.state().kills.push(pid);
         Ok(())
@@ -1289,78 +934,6 @@ impl Sys for FakeSys {
         }
         s.sysctls.insert(name.to_owned(), value.to_owned());
         Ok(())
-    }
-
-    fn pf_main_rules(&self) -> Result<String> {
-        let mut s = self.state();
-        if s.failing.remove("pfctl -sn") {
-            return Err(fail("pfctl -sn", "pfctl: /dev/pf: Permission denied"));
-        }
-        Ok(s.main_rules.clone())
-    }
-
-    fn pf_states(&self) -> Result<Vec<PfState>> {
-        let mut s = self.state();
-        if s.failing.remove("pfctl -ss") {
-            return Err(fail("pfctl -ss", "Device busy"));
-        }
-        Ok(s.states.clone())
-    }
-
-    fn pf_connections(&self) -> Result<Vec<PfConn>> {
-        let mut s = self.state();
-        if s.failing.remove("pfctl -ss") {
-            return Err(fail("pfctl -ss", "Device busy"));
-        }
-        Ok(s.connections.clone())
-    }
-
-    fn pf_kill_state(&self, id: &str) -> Result<()> {
-        let mut s = self.state();
-        if s.failing.remove("pfctl -k") {
-            return Err(fail("pfctl -k", "Device busy"));
-        }
-        s.states.retain(|s| s.id != id);
-        Ok(())
-    }
-
-    fn pf_load_anchor(&self, anchor: &str, rules: &str) -> Result<()> {
-        let mut s = self.state();
-        if s.broken_anchors.contains(anchor) {
-            return Err(fail("pfctl -f", "Device busy"));
-        }
-        check_pf_rules(rules)?;
-        for (table, addrs) in pf_tables(rules) {
-            s.tables.insert((anchor.to_owned(), table), addrs);
-        }
-        s.anchors.insert(anchor.to_owned(), rules.to_owned());
-        Ok(())
-    }
-
-    fn pf_flush_anchor(&self, anchor: &str) -> Result<()> {
-        let mut s = self.state();
-        s.anchors.remove(anchor);
-        s.tables.retain(|(a, _), _| a != anchor);
-        Ok(())
-    }
-
-    fn pf_table_replace(&self, anchor: &str, table: &str, addrs: &[IpAddr]) -> Result<()> {
-        let mut addrs = addrs.to_vec();
-        addrs.sort();
-        addrs.dedup();
-        self.state()
-            .tables
-            .insert((anchor.to_owned(), table.to_owned()), addrs);
-        Ok(())
-    }
-
-    fn pf_table_show(&self, anchor: &str, table: &str) -> Result<Vec<IpAddr>> {
-        Ok(self
-            .state()
-            .tables
-            .get(&(anchor.to_owned(), table.to_owned()))
-            .cloned()
-            .unwrap_or_default())
     }
 
     fn zfs_list(&self, root: &str) -> Result<Vec<Dataset>> {
@@ -2124,28 +1697,6 @@ impl Sys for FakeSys {
         Ok(())
     }
 
-    fn mount_nullfs(&self, _source: &str, target: &str, _read_only: bool) -> Result<()> {
-        self.mount_tmpfs(target, None, 0)
-    }
-
-    fn mount_devfs(&self, target: &str, _ruleset: u32) -> Result<()> {
-        self.mount_tmpfs(target, None, 0)
-    }
-
-    fn devfs_link(&self, dev: &str, name: &str, target: &str) -> Result<()> {
-        let link = format!("{}/{name}", dev.trim_end_matches('/'));
-        let mut s = self.state();
-        if s.links.contains_key(&link) {
-            return Err(fail("ln", format!("{link}: File exists")));
-        }
-        s.links.insert(link, target.to_owned());
-        Ok(())
-    }
-
-    fn mount_pseudo(&self, _fstype: &str, target: &str, _options: &str) -> Result<()> {
-        self.mount_tmpfs(target, None, 0)
-    }
-
     fn mount_fs(&self, fstype: &str, source: &str, target: &str, _options: &str) -> Result<()> {
         if fstype == "ufs" && !self.state().filesystems.contains_key(source) {
             return Err(fail("mount", format!("{source}: Invalid argument")));
@@ -2297,8 +1848,6 @@ impl Sys for FakeSys {
         if s.held.remove(path) {
             return Ok(());
         }
-        let inside = format!("{path}/");
-        s.links.retain(|l, _| !l.starts_with(&inside));
         s.sources.remove(path);
         match s.mounts.remove(path) {
             Some(_) => Ok(()),
@@ -2330,24 +1879,24 @@ impl Sys for FakeSys {
         if !s.netns.remove(name) {
             return Err(Error::NotFound(format!("netns {name}")));
         }
-        let moved: Vec<String> = s
+        let moved: Vec<(Option<String>, String)> = s
             .interfaces
-            .iter()
-            .filter(|(_, i)| i.jail.as_deref() == Some(name))
-            .map(|(n, _)| n.clone())
+            .keys()
+            .filter(|(ns, _)| ns.as_deref() == Some(name))
+            .cloned()
             .collect();
-        for n in moved {
-            let peer = s.interfaces.remove(&n).and_then(|i| i.peer);
+        for key in moved {
+            let peer = s.interfaces.remove(&key).and_then(|i| i.peer);
             if let Some(p) = peer {
+                let pname = p.1.clone();
                 s.interfaces.remove(&p);
                 for iface in s.interfaces.values_mut() {
-                    iface.members.retain(|m| m != &p);
+                    iface.members.retain(|m| m != &pname);
                 }
             }
         }
         s.routes.remove(&Some(name.to_owned()));
         s.interface_routes.remove(&Some(name.to_owned()));
-        s.addr_policies.remove(name);
         Ok(())
     }
 
@@ -2357,15 +1906,20 @@ impl Sys for FakeSys {
 
     fn veth_create(&self, host: &str, peer: &str) -> Result<()> {
         let mut s = self.state();
-        if s.interfaces.contains_key(host) || s.interfaces.contains_key(peer) {
+        if host.len() > 15 || peer.len() > 15 {
+            return Err(fail("ip link add veth", "Invalid argument"));
+        }
+        if s.interfaces.contains_key(&(None, host.to_owned()))
+            || s.interfaces.contains_key(&(None, peer.to_owned()))
+        {
             return Err(fail("ip link add veth", "File exists"));
         }
         for (me, other) in [(host, peer), (peer, host)] {
             let ether = Some(s.new_ether());
             s.interfaces.insert(
-                me.to_owned(),
+                (None, me.to_owned()),
                 FakeInterface {
-                    peer: Some(other.to_owned()),
+                    peer: Some((None, other.to_owned())),
                     ether,
                     ..Default::default()
                 },
@@ -2412,14 +1966,102 @@ impl Sys for FakeSys {
 
     fn nft_apply(&self, script: &str) -> Result<()> {
         let mut s = self.state();
-        s.nft_scripts.push(script.to_owned());
         for line in script.lines() {
             let words: Vec<&str> = line.split_whitespace().collect();
-            if words.first() == Some(&"table") && words.len() >= 3 {
-                s.nft_tables.insert(
-                    (words[1].to_owned(), words[2].trim_end_matches('{').to_owned()),
-                    script.to_owned(),
-                );
+            let target = match words.as_slice() {
+                ["table", fam, name, ..]
+                | ["add", "table", fam, name, ..]
+                | ["flush", "table", fam, name, ..]
+                | ["delete", "table", fam, name, ..] => {
+                    Some(((*fam).to_owned(), name.trim_end_matches('{').to_owned()))
+                }
+                _ => None,
+            };
+            if let Some(key) = target
+                && s.broken_nft_tables.contains(&key)
+            {
+                return Err(fail(
+                    "nft -f -",
+                    format!("table {} {} failed (fake)", key.0, key.1),
+                ));
+            }
+        }
+        s.nft_scripts.push(script.to_owned());
+        let mut cur_table: Option<(String, String)> = None;
+        let mut cur_block = String::new();
+        let mut depth: i32 = 0;
+        let mut cur_set: Option<String> = None;
+        for line in script.lines() {
+            let trimmed = line.trim();
+            let words: Vec<&str> = trimmed.split_whitespace().collect();
+            if depth == 0 {
+                match words.as_slice() {
+                    ["delete", "table", fam, name] => {
+                        let key = ((*fam).to_owned(), (*name).to_owned());
+                        s.nft_tables.remove(&key);
+                        s.nft_sets
+                            .retain(|(f, t, _), _| !(f == &key.0 && t == &key.1));
+                        continue;
+                    }
+                    ["flush", "table", fam, name] => {
+                        let key = ((*fam).to_owned(), (*name).to_owned());
+                        s.nft_sets
+                            .retain(|(f, t, _), _| !(f == &key.0 && t == &key.1));
+                        continue;
+                    }
+                    ["table", fam, name, rest @ ..]
+                        if name.ends_with('{') || rest.first() == Some(&"{") =>
+                    {
+                        let tname = name.trim_end_matches('{').to_owned();
+                        cur_table = Some(((*fam).to_owned(), tname));
+                        cur_block.clear();
+                        cur_block.push_str(line);
+                        cur_block.push('\n');
+                        depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                        if depth <= 0
+                            && let Some(key) = cur_table.take()
+                        {
+                            s.nft_tables.insert(key, cur_block.clone());
+                            depth = 0;
+                        }
+                        continue;
+                    }
+                    _ => continue,
+                }
+            }
+            cur_block.push_str(line);
+            cur_block.push('\n');
+            if let Some((fam, tbl)) = &cur_table {
+                if depth == 1 && words.first() == Some(&"set") && words.len() >= 2 {
+                    let sname = words[1].trim_end_matches('{').to_owned();
+                    s.nft_sets
+                        .entry((fam.clone(), tbl.clone(), sname.clone()))
+                        .or_default();
+                    cur_set = Some(sname);
+                } else if let Some(sname) = &cur_set
+                    && let Some(rest) = trimmed.strip_prefix("elements")
+                    && let Some((_, after)) = rest.split_once('{')
+                    && let Some((inside, _)) = after.split_once('}')
+                {
+                    let elems: Vec<String> = inside
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|e| !e.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    s.nft_sets
+                        .insert((fam.clone(), tbl.clone(), sname.clone()), elems);
+                }
+            }
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if depth <= 1 {
+                cur_set = None;
+            }
+            if depth <= 0 {
+                if let Some(key) = cur_table.take() {
+                    s.nft_tables.insert(key, cur_block.clone());
+                }
+                depth = 0;
             }
         }
         Ok(())
@@ -2436,6 +2078,14 @@ impl Sys for FakeSys {
 
     fn nft_delete_table(&self, family: &str, table: &str) -> Result<()> {
         let mut s = self.state();
+        if s.broken_nft_tables
+            .contains(&(family.to_owned(), table.to_owned()))
+        {
+            return Err(fail(
+                "nft delete table",
+                format!("table {family} {table} failed (fake)"),
+            ));
+        }
         s.nft_tables.remove(&(family.to_owned(), table.to_owned()));
         s.nft_sets
             .retain(|(f, t, _), _| !(f == family && t == table));
@@ -2449,11 +2099,106 @@ impl Sys for FakeSys {
         set: &str,
         elements: &[String],
     ) -> Result<()> {
-        self.state().nft_sets.insert(
+        let mut s = self.state();
+        if s.broken_nft_tables
+            .contains(&(family.to_owned(), table.to_owned()))
+        {
+            return Err(fail(
+                "nft replace set",
+                format!("table {family} {table} failed (fake)"),
+            ));
+        }
+        s.nft_sets.insert(
             (family.to_owned(), table.to_owned(), set.to_owned()),
             elements.to_vec(),
         );
         Ok(())
+    }
+
+    fn interface_rename_in(&self, netns: Option<&str>, name: &str, new_name: &str) -> Result<()> {
+        let mut s = self.state();
+        s.check_netns("ip link set name", netns)?;
+        let ns_key = netns.map(str::to_owned);
+        if s.interfaces.contains_key(&(ns_key.clone(), new_name.to_owned())) {
+            return Err(fail("ip link set name", "File exists"));
+        }
+        if new_name.len() > 15 {
+            return Err(fail("ip link set name", "Invalid argument"));
+        }
+        s.interface_mut("ip link set name", netns, name)?;
+        let i = s
+            .interfaces
+            .remove(&(ns_key.clone(), name.to_owned()))
+            .expect("checked");
+        let new_key = (ns_key.clone(), new_name.to_owned());
+        if let Some(peer) = &i.peer
+            && let Some(p) = s.interfaces.get_mut(peer)
+        {
+            p.peer = Some(new_key.clone());
+        }
+        if netns.is_none() {
+            for other in s.interfaces.values_mut() {
+                for m in other.members.iter_mut().filter(|m| *m == name) {
+                    *m = new_name.to_owned();
+                }
+            }
+        }
+        s.interfaces.insert(new_key, i);
+        Ok(())
+    }
+
+    fn conntrack_list(&self) -> Result<Vec<Conn>> {
+        let mut s = self.state();
+        if s.failing.remove("conntrack -L") {
+            return Err(fail("conntrack -L", "failed (fake)"));
+        }
+        Ok(s.connections.clone())
+    }
+
+    fn conntrack_delete_ip(&self, ip: IpAddr) -> Result<()> {
+        let mut s = self.state();
+        if s.failing.remove("conntrack -D") {
+            return Err(fail("conntrack -D", "failed (fake)"));
+        }
+        s.conntrack_killed.push(ip);
+        s.connections.retain(|c| {
+            c.client.ip() != ip
+                && c.server.ip() != ip
+                && c.addressed.is_none_or(|a| a.ip() != ip)
+                && c.translated.is_none_or(|a| a.ip() != ip)
+        });
+        Ok(())
+    }
+
+    fn vip_add(&self, interface: &str, addr: Ipv4Addr) -> Result<()> {
+        let mut s = self.state();
+        if s.failing.remove("vip_add") {
+            return Err(fail("ip addr replace", "failed (fake)"));
+        }
+        s.vips
+            .entry(interface.to_owned())
+            .or_default()
+            .insert(addr);
+        Ok(())
+    }
+
+    fn vip_remove(&self, interface: &str, addr: Ipv4Addr) -> Result<()> {
+        let mut s = self.state();
+        if s.failing.remove("vip_remove") {
+            return Err(fail("ip addr del", "failed (fake)"));
+        }
+        if let Some(set) = s.vips.get_mut(interface) {
+            set.remove(&addr);
+        }
+        Ok(())
+    }
+
+    fn vip_has(&self, interface: &str, addr: Ipv4Addr) -> Result<bool> {
+        Ok(self
+            .state()
+            .vips
+            .get(interface)
+            .is_some_and(|set| set.contains(&addr)))
     }
 
     fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()> {
@@ -2464,47 +2209,6 @@ impl Sys for FakeSys {
             .insert(target.to_owned(), format!("bind {ro} {source}"));
         Ok(())
     }
-}
-
-/// As far as the fake goes with pf.conf: each line's keyword, and the order
-/// pfctl insists on, translation before filtering.
-fn check_pf_rules(rules: &str) -> Result<()> {
-    let mut filtering = false;
-    for line in rules.lines() {
-        let Some(word) = line.split_whitespace().next() else {
-            continue;
-        };
-        match word {
-            w if w.starts_with('#') => {}
-            "table" | "set" => {}
-            "nat" | "rdr" | "binat" | "nat-anchor" | "rdr-anchor" | "binat-anchor" => {
-                if filtering {
-                    return Err(fail("pfctl -f", "Rules must be in order"));
-                }
-            }
-            "pass" | "block" | "match" | "anchor" | "antispoof" => filtering = true,
-            _ => return Err(fail("pfctl -f", format!("syntax error: {line}"))),
-        }
-    }
-    Ok(())
-}
-
-/// The tables `rules` give addresses: `table <t> { 10.0.0.1 10.0.0.2 }`.
-fn pf_tables(rules: &str) -> Vec<(String, Vec<IpAddr>)> {
-    rules
-        .lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix("table <")?;
-            let (name, rest) = rest.split_once('>')?;
-            let (_, addrs) = rest.split_once('{')?;
-            let addrs = addrs.split('}').next()?;
-            let addrs = addrs
-                .split([' ', ','])
-                .filter_map(|a| a.parse().ok())
-                .collect();
-            Some((name.to_owned(), addrs))
-        })
-        .collect()
 }
 
 fn apply_prop(ds: &mut Dataset, prop: &str, value: &str) -> Result<()> {
@@ -2679,7 +2383,7 @@ fn partially(dataset: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Ipv4Net, Resource};
+    use crate::Ipv4Net;
 
     fn up(addr: &str) -> IfConfig {
         IfConfig {
@@ -2698,21 +2402,22 @@ mod tests {
         sys.interface_configure(None, "legion0", &up("10.200.3.1/24"))
             .unwrap();
 
-        sys.add_jail("infra1", true);
-        sys.add_jail("plain", false);
-        let pair = sys.epair_create().unwrap();
-        sys.bridge_add_member("legion0", &pair.a).unwrap();
+        sys.netns_create("infra1").unwrap();
+        sys.veth_create("lp1", "vp1").unwrap();
+        sys.bridge_add_member("legion0", "lp1").unwrap();
         assert!(
-            sys.interface_move(&pair.b, "plain").is_err(),
-            "not a VNET jail"
+            sys.interface_move("vp1", "missing").is_err(),
+            "missing netns"
         );
-        sys.interface_move(&pair.b, "infra1").unwrap();
-        // The b end is no longer in the host stack.
+        sys.interface_move("vp1", "infra1").unwrap();
+        sys.interface_rename_in(Some("infra1"), "vp1", "eth0")
+            .unwrap();
+        // Peer is no longer in the host stack.
         assert!(
-            sys.interface_configure(None, &pair.b, &up("10.200.3.17/24"))
+            sys.interface_configure(None, "eth0", &up("10.200.3.17/24"))
                 .is_err()
         );
-        sys.interface_configure(Some("infra1"), &pair.b, &up("10.200.3.17/24"))
+        sys.interface_configure(Some("infra1"), "eth0", &up("10.200.3.17/24"))
             .unwrap();
         assert!(
             sys.route_add(
@@ -2739,36 +2444,24 @@ mod tests {
             addr6: Some("fd00:10:200:3::11/64".parse().unwrap()),
             ..Default::default()
         };
-        sys.interface_configure(Some("infra1"), &pair.b, &addr6)
+        sys.interface_configure(Some("infra1"), "eth0", &addr6)
             .unwrap();
         sys.route_add(Some("infra1"), Destination::Default6, gw6)
             .unwrap();
         assert_eq!(sys.routes(Some("infra1")).len(), 2);
-        assert_eq!(sys.interfaces(Some("infra1")).unwrap(), ["lo0", "epair0b"]);
-        assert_eq!(sys.interface("legion0").unwrap().members, ["epair0a"]);
+        assert_eq!(sys.interfaces(Some("infra1")).unwrap(), ["lo", "eth0"]);
+        assert_eq!(sys.interface("legion0").unwrap().members, ["lp1"]);
 
-        // Removing the jail returns b to the host; destroying a removes both.
-        sys.remove_jail("infra1");
-        let b = sys.interface(&pair.b).unwrap();
-        assert_eq!((b.jail, b.config), (None, IfConfig::default()));
+        // Deleting the netns destroys its veth pair and removes the host side from the bridge.
+        sys.netns_delete("infra1").unwrap();
+        assert!(sys.interface_in(Some("infra1"), "eth0").is_none());
+        assert!(sys.interface("lp1").is_none());
         assert!(sys.routes(Some("infra1")).is_empty());
-        sys.interface_destroy(&pair.a).unwrap();
-        assert!(sys.interface(&pair.b).is_none());
         assert!(sys.interface("legion0").unwrap().members.is_empty());
-    }
-
-    #[test]
-    fn child_jails() {
-        let sys = FakeSys::new();
-        let parent = sys.add_jail("infra1", true);
-        sys.jail_set("infra1", &[("children.max", "4")]).unwrap();
-        sys.add_jail("infra1.web", false);
-        let jails = sys.jails().unwrap();
-        assert_eq!(jails[0].children_max, 4);
-        assert_eq!(jails[0].children_cur, 1);
-        assert_eq!(jails[1].parent, parent);
-        sys.remove_jail("infra1");
-        assert!(sys.jails().unwrap().is_empty());
+        assert!(matches!(
+            sys.netns_delete("infra1"),
+            Err(Error::NotFound(_))
+        ));
     }
 
     #[test]
@@ -2825,79 +2518,59 @@ mod tests {
     }
 
     #[test]
-    fn carp_hosts_take_the_whole_setting() {
+    fn vips_nft_cgroups_and_zfs() {
         let sys = FakeSys::new();
-        let mut carp = Carp {
-            vhid: 7,
-            addr: Ipv4Addr::new(192, 0, 2, 100),
-            password: "one".into(),
-            advskew: 100,
+
+        // Floating VIPs
+        let vip = Ipv4Addr::new(192, 0, 2, 100);
+        assert!(!sys.vip_has("eth0", vip).unwrap());
+        sys.vip_add("eth0", vip).unwrap();
+        assert!(sys.vip_has("eth0", vip).unwrap());
+        assert!(sys.vips("eth0").contains(&vip));
+        sys.vip_remove("eth0", vip).unwrap();
+        assert!(!sys.vip_has("eth0", vip).unwrap());
+
+        // cgroups v2
+        let lim = CgroupLimits {
+            memory_max: Some(64 << 20),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+            pids_max: Some(64),
+            cpuset_cpus: None,
         };
-        sys.carp_set("re0", &carp, None).unwrap();
-        carp.password = "two".into();
-        carp.advskew = 0;
-        sys.carp_set("re0", &carp, None).unwrap();
-        assert_eq!(sys.carp("re0", 7).unwrap().0, carp);
-        // The address moves to another virtual host.
-        carp.vhid = 8;
-        sys.carp_set("re0", &carp, Some(CarpState::Master)).unwrap();
-        assert!(sys.carp("re0", 7).is_none());
-        assert_eq!(sys.carp("re0", 8), Some((carp.clone(), CarpState::Master)));
-        // Another interface's virtual host stays.
-        sys.carp_set(
-            "re1",
-            &Carp {
-                vhid: 7,
-                ..carp.clone()
+        sys.cgroup_set_limits("legion/p1/app", &lim).unwrap();
+        assert_eq!(sys.cgroup_limits("legion/p1/app"), Some(lim));
+        sys.set_cgroup_usage(
+            "legion/p1/app",
+            CgroupUsage {
+                memory_current: 42,
+                cpu_usage_usec: 1000,
+                pids_current: 2,
+                ..Default::default()
             },
-            None,
-        )
-        .unwrap();
-        assert!(sys.carp("re0", 8).is_some() && sys.carp("re1", 7).is_some());
-    }
+        );
+        assert_eq!(sys.cgroup_usage("legion/p1/app").unwrap().memory_current, 42);
+        sys.cgroup_remove("legion/p1/app").unwrap();
+        assert!(sys.cgroup_usage("legion/p1/app").is_err());
 
-    #[test]
-    fn rctl_pf_zfs() {
-        let sys = FakeSys::new();
-        let rule = RctlRule {
-            jail: "infra1.web".into(),
-            resource: Resource::MaxProc,
-            amount: 64,
-        };
-        sys.rctl_add(&rule).unwrap();
-        sys.rctl_add(&rule).unwrap();
-        assert_eq!(sys.rctl_rules(), std::slice::from_ref(&rule));
-        // A new amount replaces the old, as rctl does.
-        let raised = RctlRule {
-            amount: 128,
-            ..rule.clone()
-        };
-        sys.rctl_add(&raised).unwrap();
-        assert_eq!(sys.rctl_rules(), [raised]);
-        sys.rctl_add(&rule).unwrap();
-        assert_eq!(sys.rctl_rules(), std::slice::from_ref(&rule));
-        sys.rctl_remove_jail("infra1.web").unwrap();
-        sys.rctl_remove_jail("infra1.web").unwrap();
-        assert!(sys.rctl_rules().is_empty());
-        sys.set_usage("infra1.web", &[("memoryuse", 42)]);
-        assert_eq!(sys.rctl_usage("infra1.web").unwrap()["memoryuse"], 42);
-
-        let ip = |n| IpAddr::V4(Ipv4Addr::new(10, 200, 3, n));
-        sys.pf_table_replace("legion/svc", "svc_web", &[ip(9), ip(3), ip(9)])
+        // nftables
+        let script = "table inet legion_test {\n  set backends {\n    type ipv4_addr\n    elements = { 10.200.3.3, 10.200.3.9 }\n  }\n}\n";
+        sys.nft_apply(script).unwrap();
+        assert_eq!(
+            sys.nft_set("inet", "legion_test", "backends").unwrap(),
+            ["10.200.3.3", "10.200.3.9"]
+        );
+        sys.nft_replace_set("inet", "legion_test", "backends", &["10.200.3.5".into()])
             .unwrap();
         assert_eq!(
-            sys.pf_table_show("legion/svc", "svc_web").unwrap(),
-            [ip(3), ip(9)]
+            sys.nft_set("inet", "legion_test", "backends").unwrap(),
+            ["10.200.3.5"]
         );
-        sys.pf_load_anchor("legion/svc", "pass all\n").unwrap();
-        sys.pf_flush_anchor("legion/svc").unwrap();
-        assert!(sys.anchor("legion/svc").is_none());
-        assert!(
-            sys.pf_table_show("legion/svc", "svc_web")
-                .unwrap()
-                .is_empty()
-        );
+        sys.nft_delete_table("inet", "legion_test").unwrap();
+        assert!(sys.nft_list_table("inet", "legion_test").unwrap().is_empty());
+        assert!(sys.nft_set("inet", "legion_test", "backends").is_none());
 
+        // ZFS
         sys.zfs_create("tank/legion/volumes/shop/data", &[("quota", "1024")])
             .unwrap();
         sys.zfs_create("tank/legion/volumes/shop/data", &[])

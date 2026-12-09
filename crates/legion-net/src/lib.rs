@@ -2,17 +2,16 @@
 //!
 //! Each node owns a subnet of the cluster's pod network and holds a bridge,
 //! `legion0`, with the subnet's first address as every pod's gateway. A pod
-//! gets an epair: the host end joins the bridge, the other end moves into
-//! the pod's infra jail and carries the pod's address and default route.
-//! The host end is renamed after the task (`lp<id>`), so the agent finds it
-//! again after a restart, and destroying it removes the pair.
+//! gets a Linux `veth` pair: the host end (`lp<id>`) joins the bridge, and
+//! the peer end moves into the pod's network namespace as `eth0` with the
+//! pod's address and default route. Destroying the host end removes the pair.
 //!
 //! Pods on other nodes are reached over the WireGuard mesh ([`mesh`]);
-//! services, published ports and NAT to the outside are pf rules ([`lb`]).
+//! services, published ports, and NAT to the outside are nftables rules ([`lb`]).
 //!
 //! The network is dual-stack (DESIGN.md §5.7), with nothing allocated for
 //! IPv6: every address Legion gives out is IPv4, and each has an IPv6 twin
-//! ([`v6`]) that the bridge, pods, mesh, pf and DNS use beside it.
+//! ([`v6`]) that the bridge, pods, mesh, nftables, and DNS use beside it.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -157,26 +156,10 @@ pub enum PodV6 {
     Off,
 }
 
-/// The longest interface name FreeBSD takes.
+/// The longest Linux interface name (`IFNAMSIZ - 1`).
 const IFNAMSIZ: usize = 15;
-
-/// The address selection policies (prefix, precedence, label) of RFC 6724
-/// preferring IPv4, as FreeBSD's rc installs them on a host
-/// (`ip6addrctl_policy="ipv4_prefer"`, which `AUTO` picks there). A new
-/// VNET has none, and without them a pod ranks its ULA source above IPv4:
-/// it tries an outside name's IPv6 address first, which it cannot reach
-/// (no NAT66), and waits for that to time out before IPv4.
-const ADDR_POLICIES: [(&str, u32, u32); 9] = [
-    ("::1/128", 50, 0),
-    ("::/0", 40, 1),
-    ("::ffff:0.0.0.0/96", 100, 4),
-    ("2002::/16", 30, 2),
-    ("2001::/32", 5, 5),
-    ("fc00::/7", 3, 13),
-    ("::/96", 1, 3),
-    ("fec0::/10", 1, 11),
-    ("3ffe::/16", 1, 12),
-];
+/// The interface name inside every pod network namespace.
+pub const POD_INTERFACE: &str = "eth0";
 
 impl PodNetwork {
     pub fn new(subnet: Ipv4Net) -> Self {
@@ -322,24 +305,23 @@ impl PodNetwork {
         u32::from(self.gateway()) < n && n < u32::from(self.broadcast())
     }
 
-    /// Gives the pod in `jail` the address `ip`: an epair whose host end
-    /// (named [`Self::host_interface`]`(id)`) joins the bridge and whose other end
-    /// moves into the jail. Does nothing if the host end exists already.
-    pub fn attach(&self, sys: &dyn Sys, id: &str, jail: &str, ip: Ipv4Addr) -> Result<(), Error> {
+    /// Gives the pod in `netns` the address `ip`: a `veth` pair whose host end
+    /// (named [`Self::host_interface`]`(id)`) joins the bridge and whose peer
+    /// moves into `netns` as `eth0`. Does nothing if the host end exists already.
+    pub fn attach(&self, sys: &dyn Sys, id: &str, netns: &str, ip: Ipv4Addr) -> Result<(), Error> {
         let host = self.host_interface(id);
         if sys.interfaces(None)?.contains(&host) {
             return Ok(());
         }
-        let pair = sys.epair_create()?;
+        let peer = named_interface("vp", id);
+        sys.veth_create(&host, &peer)?;
         let result = (|| {
-            sys.interface_rename(&pair.a, &host)?;
             self.join(sys, &host)?;
-            sys.interface_move(&pair.b, jail)?;
-            // A new VNET's loopback has only ::1; rc gives the host its
-            // 127.0.0.1, so a pod needs it set too.
+            sys.interface_move(&peer, netns)?;
+            sys.interface_rename_in(Some(netns), &peer, POD_INTERFACE)?;
             sys.interface_configure(
-                Some(jail),
-                "lo0",
+                Some(netns),
+                "lo",
                 &IfConfig {
                     addr: Some(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8)),
                     up: true,
@@ -347,8 +329,8 @@ impl PodNetwork {
                 },
             )?;
             sys.interface_configure(
-                Some(jail),
-                &pair.b,
+                Some(netns),
+                POD_INTERFACE,
                 &IfConfig {
                     addr: Some(Ipv4Net::new(ip, self.subnet.prefix)),
                     addr6: self.addr6(ip),
@@ -356,41 +338,22 @@ impl PodNetwork {
                     up: true,
                 },
             )?;
-            sys.route_add(Some(jail), Destination::Default, self.gateway().into())?;
+            sys.route_add(Some(netns), Destination::Default, self.gateway().into())?;
             if self.v6 == PodV6::Off {
                 return Ok(());
             }
-            let policies: Vec<(Ipv6Net, u32, u32)> = ADDR_POLICIES
-                .iter()
-                .map(|(p, prec, label)| (p.parse().expect("a prefix"), *prec, *label))
-                .collect();
-            sys.addr_policy_add(jail, &policies)?;
-            sys.route_add(Some(jail), Destination::Default6, self.gateway6().into())
+            sys.route_add(Some(netns), Destination::Default6, self.gateway6().into())
         })();
         if let Err(e) = result {
-            // Either end name works until the rename; try both.
-            for name in [&host, &pair.a] {
-                if sys.interface_destroy(name).is_ok() {
-                    break;
-                }
-            }
+            let _ = sys.interface_destroy(&host);
             return Err(e);
         }
         Ok(())
     }
 
-    /// Puts a pod's host end (an epair's, a guest's tap) on the bridge,
-    /// with the bridge's MTU and Ethernet address. With an address of its
-    /// own, the pod's ARP for the gateway could be answered with it: the
-    /// bridge hands a broadcast up on the member it came in on as well as
-    /// on itself, and ARP answers with the address of the interface it
-    /// heard on, twice, the last answer winning. Frames to the member's
-    /// address are then taken in on the member, where the VIPs' rules,
-    /// which are on the bridge, never see them, and the pod's VIPs fail
-    /// until the host's next ARP request gives it the bridge's address
-    /// again. Neighbor discovery answers on the bridge only.
+    /// Attaches a pod's host-side `veth` to the bridge with the network's MTU
+    /// and brings it up.
     pub fn join(&self, sys: &dyn Sys, name: &str) -> Result<(), Error> {
-        sys.interface_set_ether(name, &sys.interface_ether(&self.bridge)?)?;
         sys.interface_configure(
             None,
             name,
@@ -403,7 +366,7 @@ impl PodNetwork {
         sys.bridge_add_member(&self.bridge, name)
     }
 
-    /// Removes the pod's epair, wherever its jail end is.
+    /// Removes the pod's `veth` pair, wherever its peer end is.
     pub fn detach(&self, sys: &dyn Sys, id: &str) -> Result<(), Error> {
         let host = self.host_interface(id);
         if sys.interfaces(None)?.contains(&host) {
@@ -518,7 +481,7 @@ mod tests {
             "fd00:10:200:3::1/64"
         );
 
-        sys.add_jail("infra1", true);
+        sys.netns_create("infra1").unwrap();
         net.attach(&sys, "00000000000000aa", "infra1", ip("10.200.3.2"))
             .unwrap();
         net.attach(&sys, "00000000000000aa", "infra1", ip("10.200.3.2"))
@@ -528,41 +491,41 @@ mod tests {
             sys.interface(BRIDGE).unwrap().members,
             std::slice::from_ref(&host)
         );
-        // The bridge's own address: ARP's answers name the bridge.
-        assert_eq!(sys.interface(&host).unwrap().ether, bridge.ether);
-        assert!(bridge.ether.is_some());
         let inside = sys.interfaces(Some("infra1")).unwrap();
-        assert_eq!(inside, ["lo0", "epair0b"]);
-        let b = sys.interface("epair0b").unwrap();
+        assert_eq!(inside, ["lo", POD_INTERFACE]);
+        let b = sys.interface_in(Some("infra1"), POD_INTERFACE).unwrap();
         assert_eq!(b.config.addr.unwrap().to_string(), "10.200.3.2/24");
         assert_eq!(b.config.addr6.unwrap().to_string(), "fd00:10:200:3::2/64");
         let routes = sys.routes(Some("infra1"));
         assert_eq!(routes[&Destination::Default], net.gateway());
         assert_eq!(routes[&Destination::Default6], net.gateway6());
-        // The host's address selection: IPv4 before a ULA source's IPv6.
-        let policies = sys.addr_policies("infra1");
-        assert_eq!(policies.len(), 9);
-        let ranked = |p: &str| {
-            policies
-                .iter()
-                .find(|(n, ..)| n.to_string() == p)
-                .map(|(_, prec, label)| (*prec, *label))
-        };
-        assert_eq!(ranked("::ffff:0.0.0.0/96"), Some((100, 4)));
-        assert_eq!(ranked("fc00::/7"), Some((3, 13)));
 
-        // A jail without VNET cannot take the interface; nothing is left.
-        sys.add_jail("plain", false);
+        // A second pod gets its own `eth0` in its own netns without colliding.
+        sys.netns_create("infra2").unwrap();
+        net.attach(&sys, "00000000000000cc", "infra2", ip("10.200.3.4"))
+            .unwrap();
+        assert_eq!(
+            sys.interface_in(Some("infra2"), POD_INTERFACE)
+                .unwrap()
+                .config
+                .addr
+                .unwrap()
+                .to_string(),
+            "10.200.3.4/24"
+        );
+        net.detach(&sys, "00000000000000cc").unwrap();
+
+        // A missing netns cannot take the interface; nothing is left.
         assert!(
-            net.attach(&sys, "00000000000000bb", "plain", ip("10.200.3.3"))
+            net.attach(&sys, "00000000000000bb", "missing", ip("10.200.3.3"))
                 .is_err()
         );
         assert!(sys.interface(&host_interface("00000000000000bb")).is_none());
-        assert!(sys.interface("epair1a").is_none() && sys.interface("epair1b").is_none());
+        assert!(sys.interface("vp0000000000bb").is_none());
 
         net.detach(&sys, "00000000000000aa").unwrap();
         net.detach(&sys, "00000000000000aa").unwrap(); // gone: fine
-        assert!(sys.interface("epair0b").is_none());
+        assert!(sys.interface_in(Some("infra1"), POD_INTERFACE).is_none());
         assert!(sys.interface(BRIDGE).unwrap().members.is_empty());
     }
 
@@ -576,7 +539,7 @@ mod tests {
         assert!(sys.interface(BRIDGE).is_none(), "not Legion's");
         let bridge = sys.interface("legionlocal0").unwrap();
         assert_eq!(bridge.config.addr.unwrap().to_string(), "10.88.0.1/16");
-        sys.add_jail("j1", true);
+        sys.netns_create("j1").unwrap();
         let id = "0123456789abcdef0123";
         net.attach(&sys, id, "j1", ip("10.88.0.2")).unwrap();
         let host = net.host_interface(id);
@@ -624,10 +587,10 @@ mod tests {
         assert_ne!(net.gateway6(), legion.gateway6());
         assert_eq!(bridge.config.mtu, Some(1500));
         assert_eq!(net.subnet6().to_string(), "fd00:88::/64");
-        sys.add_jail("j1", true);
+        sys.netns_create("j1").unwrap();
         net.attach(&sys, "00000000000000aa", "j1", ip("10.88.1.5"))
             .unwrap();
-        let b = sys.interface("epair0b").unwrap();
+        let b = sys.interface_in(Some("j1"), POD_INTERFACE).unwrap();
         assert_eq!(b.config.addr6.unwrap().to_string(), "fd00:88::1:5/64");
         assert_eq!(b.config.mtu, Some(1500));
         let routes = sys.routes(Some("j1"));
@@ -639,12 +602,11 @@ mod tests {
         let net = local().without_v6();
         net.ensure_bridge(&sys).unwrap();
         assert_eq!(sys.interface("legionlocal0").unwrap().config.addr6, None);
-        sys.add_jail("j2", true);
+        sys.netns_create("j2").unwrap();
         net.attach(&sys, "00000000000000bb", "j2", ip("10.88.0.2"))
             .unwrap();
-        assert_eq!(sys.interface("epair0b").unwrap().config.addr6, None);
+        assert_eq!(sys.interface_in(Some("j2"), POD_INTERFACE).unwrap().config.addr6, None);
         assert!(!sys.routes(Some("j2")).contains_key(&Destination::Default6));
-        assert!(sys.addr_policies("j2").is_empty());
 
         // Legion's own, unchanged.
         assert_eq!((legion.v6, legion.mtu), (PodV6::Cluster, MTU));

@@ -1,80 +1,56 @@
-//! What [`FakeSys`] stands in for, held to what FreeBSD does. Every other
+//! What [`FakeSys`] stands in for, held to what Linux does. Every other
 //! crate's tests trust the fake: a rule it doesn't have is a mistake only a
 //! node finds, and a rule it has wrongly is one a test is written around.
 //! So each rule here is one function over [`Sys`], run against the fake
 //! always, and against [`Shell`] when qualifying.
 //!
-//! The `real_` tests are ignored by default and need root. `real_jails` makes
-//! throwaway jails named `lcontract*`; `real_zfs` needs `LEGION_SYS_ZFS_ROOT`
-//! naming a dataset it may create children under; `real_pf` loads rules, so
-//! it refuses to run outside a VNET jail (see `live.rs`).
+//! The `real_` tests are ignored by default and need root (or an unprivileged
+//! user+network namespace for nftables). `real_netns` creates throwaway
+//! namespaces named `lcontract*`; `real_zfs` needs `LEGION_SYS_ZFS_ROOT`
+//! naming a dataset it may create children under.
 
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 
 use legion_sys::{Error, FakeSys, KldState, Shell, Sys};
 
-fn jail(sys: &dyn Sys, name: &str, more: &[(&str, &str)]) -> legion_sys::Result<u32> {
-    let mut params = vec![("name", name), ("path", "/"), ("persist", "")];
-    params.extend_from_slice(more);
-    sys.jail_create(&params)
-}
+fn netns_and_veth(sys: &dyn Sys) {
+    let ns = format!("lcontract{}", std::process::id());
+    let host = format!("lc{}a", std::process::id() % 10000);
+    let peer = format!("lc{}b", std::process::id() % 10000);
 
-fn exists(sys: &dyn Sys, name: &str) -> bool {
-    sys.jails().unwrap().iter().any(|j| j.name == name)
-}
+    sys.netns_create(&ns).unwrap();
+    // Idempotent on re-creation.
+    sys.netns_create(&ns).unwrap();
+    assert!(sys.netns_list().unwrap().contains(&ns));
 
-fn jails(sys: &dyn Sys) {
-    let name = format!("lcontract{}", std::process::id());
-    let child = format!("{name}.kid");
-    jail(sys, &name, &[]).unwrap();
     let rules = || -> legion_sys::Result<()> {
-        assert!(jail(sys, &name, &[]).is_err(), "a name is taken once");
+        sys.veth_create(&host, &peer)?;
+        // Duplicate link names are refused.
+        assert!(sys.veth_create(&host, &peer).is_err());
 
-        // A parameter the kernel doesn't know is refused, jail and all.
-        let other = format!("{name}x");
-        assert!(jail(sys, &other, &[("allow.nonsense", "true")]).is_err());
-        assert!(!exists(sys, &other), "nothing made");
-        assert!(sys.jail_set(&name, &[("allow.nonsense", "true")]).is_err());
-        assert!(sys.jail_set(&name, &[("children.max", "many")]).is_err());
+        sys.interface_move(&peer, &ns)?;
+        assert!(!sys.interfaces(None)?.contains(&peer));
+        assert!(sys.interfaces(Some(&ns))?.contains(&peer));
 
-        // Children: under a parent that is there. children.max limits what
-        // is made from inside a jail, not from the host.
-        assert!(jail(sys, &format!("{name}nope.kid"), &[]).is_err());
-        jail(sys, &child, &[]).unwrap();
-        sys.jail_set(&name, &[("children.max", "2")]).unwrap();
-        let got = sys.jail_get(&name, &["children.max"]).unwrap();
-        assert_eq!(got["children.max"], "2");
+        sys.interface_rename_in(Some(&ns), &peer, "eth0")?;
+        let inside = sys.interfaces(Some(&ns))?;
+        assert!(inside.contains(&"lo".to_owned()));
+        assert!(inside.contains(&"eth0".to_owned()));
 
-        // A parent takes its children with it.
-        sys.jail_remove(&name)?;
-        assert!(!exists(sys, &child), "went with its parent");
-        assert!(matches!(sys.jail_remove(&name), Err(Error::NotFound(_))));
-        assert!(matches!(
-            sys.jail_get(&name, &["children.max"]),
-            Err(Error::NotFound(_))
-        ));
+        // Moving into a missing namespace fails.
+        assert!(sys.interface_move(&host, "lcontract-no-such-ns").is_err());
+
+        sys.netns_delete(&ns)?;
+        assert!(!sys.netns_list()?.contains(&ns));
+        assert!(matches!(sys.netns_delete(&ns), Err(Error::NotFound(_))));
         Ok(())
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(rules));
-    let _ = sys.jail_remove(&name);
+    let _ = sys.interface_destroy(&host);
+    let _ = sys.netns_delete(&ns);
     match result {
         Ok(r) => r.unwrap(),
         Err(panic) => std::panic::resume_unwind(panic),
-    }
-}
-
-/// What the fake takes must be what the kernel takes, or a test passes with
-/// a parameter that fails on a node.
-fn jail_parameters(sys: &dyn Sys) {
-    let name = format!("lcontractp{}", std::process::id());
-    for (param, value) in FakeSys::JAIL_PARAMETERS {
-        // These the helper sets; the others one at a time.
-        if ["name", "path", "persist"].contains(param) {
-            continue;
-        }
-        let made = jail(sys, &name, &[(param, value)]);
-        assert!(made.is_ok(), "{param}={value}: {made:?}");
-        sys.jail_remove(&name).unwrap();
     }
 }
 
@@ -161,55 +137,68 @@ fn zfs(sys: &dyn Sys, root: &str) {
     sys.zfs_destroy(&base, true).unwrap();
 }
 
-fn pf(sys: &dyn Sys) {
-    let anchor = "legion/contract";
-    let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
-    let good = "table <t> { 10.99.0.1 }\n\
-                nat on lo0 inet from 10.99.0.0/24 to any -> 127.0.0.1\n\
-                rdr on lo0 inet proto tcp to 10.99.0.2 port 80 -> <t> port 8080\n\
-                pass quick on lo0 all\n";
-    sys.pf_load_anchor(anchor, good).unwrap();
-    assert_eq!(sys.pf_table_show(anchor, "t").unwrap(), [ip("10.99.0.1")]);
+fn nftables(sys: &dyn Sys) {
+    let table = format!("lcontract_{}", std::process::id());
+    let script = format!(
+        "add table inet {table}\n\
+         flush table inet {table}\n\
+         table inet {table} {{\n\
+           set backends {{\n\
+             type ipv4_addr\n\
+             elements = {{ 10.99.0.1 }}\n\
+           }}\n\
+           chain input {{\n\
+             type filter hook input priority 0; policy accept;\n\
+             ip saddr @backends accept\n\
+           }}\n\
+         }}\n"
+    );
+    sys.nft_apply(&script).unwrap();
+    let listed = sys.nft_list_table("inet", &table).unwrap();
+    assert!(listed.contains("backends"), "{listed}");
+    assert!(listed.contains("10.99.0.1"), "{listed}");
 
-    // Refused whole, with what was loaded still there.
-    assert!(sys.pf_load_anchor(anchor, "this is not pf\n").is_err());
-    let late = "pass all\nnat on lo0 inet from any to any -> 127.0.0.1\n";
-    assert!(sys.pf_load_anchor(anchor, late).is_err(), "out of order");
-    assert_eq!(sys.pf_table_show(anchor, "t").unwrap(), [ip("10.99.0.1")]);
-
-    sys.pf_table_replace(anchor, "t", &[ip("10.99.0.3"), ip("10.99.0.4")])
+    sys.nft_replace_set(
+        "inet",
+        &table,
+        "backends",
+        &["10.99.0.3".into(), "10.99.0.4".into()],
+    )
+    .unwrap();
+    sys.nft_replace_set("inet", &table, "backends", &[])
         .unwrap();
-    let mut now = sys.pf_table_show(anchor, "t").unwrap();
-    now.sort();
-    assert_eq!(now, [ip("10.99.0.3"), ip("10.99.0.4")]);
-    assert!(sys.pf_table_show(anchor, "nope").unwrap().is_empty());
 
-    // A persistent table is the agent's to fill: loading the rules again,
-    // as a change of services does, leaves its addresses.
-    let kept = "table <p> persist\npass quick on lo0 from <p> to any\n";
-    sys.pf_load_anchor(anchor, kept).unwrap();
-    sys.pf_table_replace(anchor, "p", &[ip("10.99.0.5")])
-        .unwrap();
-    sys.pf_load_anchor(anchor, kept).unwrap();
-    assert_eq!(sys.pf_table_show(anchor, "p").unwrap(), [ip("10.99.0.5")]);
-    // Loaded with its addresses, it holds those, whatever it held before:
-    // the load balancer sets every table so when the rules change.
-    let listed = "table <p> persist { 10.99.0.6 fd00:99::6 }\n\
-                  pass quick on lo0 from <p> to any\n";
-    sys.pf_load_anchor(anchor, listed).unwrap();
-    let mut now = sys.pf_table_show(anchor, "p").unwrap();
-    now.sort();
-    assert_eq!(now, [ip("10.99.0.6"), ip("fd00:99::6")]);
+    sys.nft_delete_table("inet", &table).unwrap();
+    assert!(sys.nft_list_table("inet", &table).unwrap().is_empty());
+    // Deleting a missing table is idempotent.
+    sys.nft_delete_table("inet", &table).unwrap();
+}
 
-    sys.pf_flush_anchor(anchor).unwrap();
-    assert!(sys.pf_table_show(anchor, "t").unwrap().is_empty());
-    assert!(sys.pf_table_show(anchor, "p").unwrap().is_empty());
+fn vips(sys: &dyn Sys, iface: &str) {
+    let addr = Ipv4Addr::new(192, 0, 2, 100);
+    assert!(!sys.vip_has(iface, addr).unwrap());
+    sys.vip_add(iface, addr).unwrap();
+    assert!(sys.vip_has(iface, addr).unwrap());
+    // Idempotent replace.
+    sys.vip_add(iface, addr).unwrap();
+    assert!(sys.vip_has(iface, addr).unwrap());
+    sys.vip_remove(iface, addr).unwrap();
+    assert!(!sys.vip_has(iface, addr).unwrap());
+    // Removing a missing VIP is fine.
+    sys.vip_remove(iface, addr).unwrap();
+}
+
+/// A module's state follows it into the kernel, and asking loads nothing.
+fn modules(sys: &dyn Sys, name: &str) {
+    assert_eq!(sys.kld_state(name).unwrap(), KldState::Available, "{name}");
+    assert_eq!(sys.kld_state(name).unwrap(), KldState::Available, "{name}");
+    sys.kld_load(name).unwrap();
+    assert_eq!(sys.kld_state(name).unwrap(), KldState::Loaded, "{name}");
 }
 
 #[test]
-fn fake_jails() {
-    jails(&FakeSys::new());
-    jail_parameters(&FakeSys::new());
+fn fake_netns_and_veth() {
+    netns_and_veth(&FakeSys::new());
 }
 
 #[test]
@@ -220,15 +209,26 @@ fn fake_zfs() {
 }
 
 #[test]
-fn fake_pf() {
-    pf(&FakeSys::new());
+fn fake_nftables() {
+    nftables(&FakeSys::new());
+}
+
+#[test]
+fn fake_vips() {
+    let sys = FakeSys::new();
+    sys.bridge_create("eth0").unwrap();
+    vips(&sys, "eth0");
+}
+
+#[test]
+fn fake_modules() {
+    modules(&FakeSys::new(), "br_netfilter");
 }
 
 #[test]
 #[ignore = "needs root"]
-fn real_jails() {
-    jails(&Shell::new());
-    jail_parameters(&Shell::new());
+fn real_netns_and_veth() {
+    netns_and_veth(&Shell::new());
 }
 
 #[test]
@@ -242,78 +242,20 @@ fn real_zfs() {
 }
 
 #[test]
-#[ignore = "needs root inside a throwaway VNET jail"]
-fn real_pf() {
-    let jailed = std::process::Command::new("sysctl")
-        .args(["-n", "security.jail.jailed"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        String::from_utf8_lossy(&jailed.stdout).trim(),
-        "1",
-        "refusing to change the host's pf; run inside a VNET jail"
-    );
-    pf(&Shell::new());
-}
-
-/// A module's state follows it into the kernel, and asking loads nothing.
-fn modules(sys: &dyn Sys, name: &str) {
-    assert_eq!(sys.kld_state(name).unwrap(), KldState::Available, "{name}");
-    assert_eq!(sys.kld_state(name).unwrap(), KldState::Available, "{name}");
-    sys.kld_load(name).unwrap();
-    assert_eq!(sys.kld_state(name).unwrap(), KldState::Loaded, "{name}");
+#[ignore = "needs CAP_NET_ADMIN (e.g. unshare -U -r -n)"]
+fn real_nftables() {
+    nftables(&Shell::new());
 }
 
 #[test]
-fn fake_modules() {
-    modules(&FakeSys::new(), "pf");
-}
-
-/// Each module the checks ask about, loaded and unloaded, on a lab VM: it
-/// unloads pf, which nothing on a shared host could stand. One that can't be
-/// unloaded is compiled in or in use, and must then read as loaded.
-#[test]
-#[ignore = "needs root on a disposable lab VM"]
-fn real_modules() {
-    if !std::path::Path::new("/etc/lab-base").exists() {
-        return legion_sys::live::skip("needs a lab VM: it unloads kernel modules");
-    }
+#[ignore = "needs CAP_NET_ADMIN (e.g. unshare -U -r -n)"]
+fn real_vips() {
     let sys = Shell::new();
-    let unload = |m: &str| {
-        std::process::Command::new("kldunload")
-            .arg(m)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
-    let mut cycled = Vec::new();
-    for m in [
-        "pf",
-        "if_bridge",
-        "if_epair",
-        "linux64",
-        "linprocfs",
-        "linsysfs",
-        "fdescfs",
-        "tmpfs",
-        "nullfs",
-    ] {
-        sys.kld_load(m).unwrap();
-        assert_eq!(sys.kld_state(m).unwrap(), KldState::Loaded, "{m}");
-        if unload(m) {
-            modules(&sys, m);
-            cycled.push(m);
-        } else {
-            println!("{m} stays in the kernel: compiled in or in use");
-        }
+    let br = format!("lcvip{}", std::process::id() % 10000);
+    sys.bridge_create(&br).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vips(&sys, &br)));
+    let _ = sys.interface_destroy(&br);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
     }
-    println!("cycled: {cycled:?}");
-    assert!(cycled.contains(&"linux64"), "{cycled:?}");
-    assert_eq!(sys.kld_state("no_such_module").unwrap(), KldState::Missing);
-    let pf = std::process::Command::new("pfctl")
-        .args(["-e", "-f", "/etc/pf.conf"])
-        .output()
-        .unwrap();
-    println!("pf back: {}", String::from_utf8_lossy(&pf.stderr));
 }

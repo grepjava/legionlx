@@ -1,22 +1,20 @@
-//! The managers' floating address (DESIGN.md §3.8): a CARP virtual host on
-//! a link the managers share. Any manager answers the API, so the address
-//! needs only to be on one that runs; the leader advertises the lowest
-//! skew and takes the address, sparing calls a forward, while followers
-//! hold it only when the leader cannot (it is down, or a manager without
-//! the address leads). On shutdown the address goes, so another takes it
-//! at once.
+//! The managers' floating address (DESIGN.md §3.8): leader-announced VIP on
+//! Linux (`ip addr replace <addr>/32 dev <iface>` + gratuitous ARP).
+//!
+//! Any manager answers the API, so the address needs only to be on the Raft
+//! leader; when leadership changes, the new leader assigns the `/32` address
+//! and announces it via gratuitous ARP while followers release it. On shutdown
+//! the leader releases the address immediately.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use legion_store::NodeId;
-use legion_sys::{Carp, CarpState, Sys};
+use legion_sys::Sys;
 use tokio::sync::watch;
 
-/// Skews the leader and the followers advertise with.
-pub const LEADER_SKEW: u8 = 0;
-pub const FOLLOWER_SKEW: u8 = 100;
-/// How often the address is set again, should something have changed it.
+/// How often the address state is reconciled, in case external link changes
+/// removed or modified it.
 const PERIOD: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -27,7 +25,22 @@ pub struct VipConfig {
     pub password: String,
 }
 
-/// Holds the address for as long as the manager runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VipState {
+    Active,
+    Standby,
+}
+
+impl VipState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VipState::Active => "master",
+            VipState::Standby => "backup",
+        }
+    }
+}
+
+/// Holds the floating address while this manager is the Raft leader.
 pub async fn run(
     sys: Arc<dyn Sys>,
     config: VipConfig,
@@ -60,7 +73,7 @@ pub async fn run(
         }
     }
     let (sys2, config2) = (sys.clone(), config.clone());
-    match tokio::task::spawn_blocking(move || sys2.carp_remove(&config2.interface, config2.addr))
+    match tokio::task::spawn_blocking(move || sys2.vip_remove(&config2.interface, config2.addr))
         .await
     {
         Ok(Ok(())) => tracing::info!(addr = %config.addr, "floating address released"),
@@ -69,28 +82,25 @@ pub async fn run(
     }
 }
 
-/// Advertises the skew for the manager's role; the leader takes the
-/// address. Returns the virtual host's state.
-async fn set(sys: &Arc<dyn Sys>, config: &VipConfig, leading: bool) -> Result<CarpState, String> {
+/// Assigns the floating `/32` address when leading and removes it when
+/// following. Returns the resulting state.
+async fn set(sys: &Arc<dyn Sys>, config: &VipConfig, leading: bool) -> Result<VipState, String> {
     let (sys, config) = (sys.clone(), config.clone());
     tokio::task::spawn_blocking(move || {
-        let carp = Carp {
-            vhid: config.vhid,
-            addr: config.addr,
-            password: config.password.clone(),
-            advskew: if leading { LEADER_SKEW } else { FOLLOWER_SKEW },
-        };
-        let state = sys
-            .carp_state(&config.interface, config.vhid)
-            .map_err(|e| e.to_string())?;
-        // A follower that holds the address keeps it until the leader's
-        // advertisements take it, so it is never left without a holder.
-        let force = (leading && state != Some(CarpState::Master)).then_some(CarpState::Master);
-        sys.carp_set(&config.interface, &carp, force)
-            .map_err(|e| e.to_string())?;
-        sys.carp_state(&config.interface, config.vhid)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "the virtual host did not appear".to_owned())
+        if leading {
+            sys.vip_add(&config.interface, config.addr)
+                .map_err(|e| e.to_string())?;
+            Ok(VipState::Active)
+        } else {
+            if sys
+                .vip_has(&config.interface, config.addr)
+                .map_err(|e| e.to_string())?
+            {
+                sys.vip_remove(&config.interface, config.addr)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(VipState::Standby)
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -103,7 +113,7 @@ mod tests {
 
     fn config() -> VipConfig {
         VipConfig {
-            interface: "re0".into(),
+            interface: "eth0".into(),
             vhid: 9,
             addr: "192.0.2.100".parse().unwrap(),
             password: "pw".into(),
@@ -114,29 +124,16 @@ mod tests {
     async fn the_leader_takes_the_address_and_followers_stand_by() {
         let fake = Arc::new(FakeSys::new());
         let sys: Arc<dyn Sys> = fake.clone();
-        assert_eq!(
-            set(&sys, &config(), false).await.unwrap(),
-            CarpState::Backup
-        );
-        let (carp, _) = fake.carp("re0", 9).unwrap();
-        assert_eq!(
-            (carp.advskew, carp.password.as_str()),
-            (FOLLOWER_SKEW, "pw")
-        );
+        let cfg = config();
 
-        assert_eq!(set(&sys, &config(), true).await.unwrap(), CarpState::Master);
-        assert_eq!(fake.carp("re0", 9).unwrap().0.advskew, LEADER_SKEW);
+        assert_eq!(set(&sys, &cfg, false).await.unwrap(), VipState::Standby);
+        assert!(!fake.vip_has("eth0", cfg.addr).unwrap());
 
-        // No longer leading, it keeps the address until another takes it.
-        assert_eq!(
-            set(&sys, &config(), false).await.unwrap(),
-            CarpState::Master
-        );
-        assert_eq!(fake.carp("re0", 9).unwrap().0.advskew, FOLLOWER_SKEW);
-        fake.set_carp_state("re0", 9, CarpState::Backup);
-        assert_eq!(
-            set(&sys, &config(), false).await.unwrap(),
-            CarpState::Backup
-        );
+        assert_eq!(set(&sys, &cfg, true).await.unwrap(), VipState::Active);
+        assert!(fake.vip_has("eth0", cfg.addr).unwrap());
+
+        // Stepping down releases the address immediately so the new leader owns it.
+        assert_eq!(set(&sys, &cfg, false).await.unwrap(), VipState::Standby);
+        assert!(!fake.vip_has("eth0", cfg.addr).unwrap());
     }
 }

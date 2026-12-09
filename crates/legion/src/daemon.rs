@@ -96,7 +96,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         .context("setting up certificates")?;
     let advertise = manager_address(opts.advertise.as_deref(), opts.listen);
     let vip = match &opts.vip {
-        Some(_) if !cfg!(target_os = "freebsd") => bail!("--vip needs CARP: FreeBSD only"),
+        Some(_) if !cfg!(target_os = "linux") => bail!("--vip requires Linux"),
         Some(v) => {
             let sys: Arc<dyn legion_sys::Sys> = Arc::new(legion_sys::Shell::new());
             Some((sys, v.clone()))

@@ -4,16 +4,12 @@
 //! `/proc/net/dev`, `/proc/spl/kstat/zfs`).
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use crate::{
-    Carp, CarpState, CgroupLimits, CgroupUsage, Dataset, DatasetSpace, Destination, Epair, Error,
-    IfConfig, IpNet, Ipv6Net, IscsiSession, Jail, KldState, PfConn, PfState, PoolIo,
-    RctlRule, Result, Sys, WgPeer,
+    CgroupLimits, CgroupUsage, Conn, Dataset, DatasetSpace, Destination, Error, IfConfig, IpNet,
+    Ipv6Net, IscsiSession, KldState, PoolIo, Result, Sys, WgPeer,
 };
 
 /// Runs one program to completion.
@@ -83,7 +79,6 @@ impl Runner for Host {
 pub struct Shell<R = Host> {
     runner: R,
     cgroup_root: PathBuf,
-    next_veth: Arc<AtomicU32>,
 }
 
 impl Default for Shell<Host> {
@@ -103,7 +98,6 @@ impl<R: Runner> Shell<R> {
         Shell {
             runner,
             cgroup_root: PathBuf::from(crate::cgroup::DEFAULT_ROOT),
-            next_veth: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -221,13 +215,6 @@ fn failed(program: &str, args: &[String], out: &CommandOutput) -> Error {
         } else {
             message.to_owned()
         },
-    }
-}
-
-fn unsupported(op: &str) -> Error {
-    Error::Failed {
-        command: op.to_owned(),
-        message: "not supported on Linux".to_owned(),
     }
 }
 
@@ -404,52 +391,6 @@ impl<R: Runner> Sys for Shell<R> {
         }
     }
 
-    // Legacy FreeBSD jail methods (removed once legion-crun replaces legion-jail).
-
-    fn jails(&self) -> Result<Vec<Jail>> {
-        Err(unsupported("jls"))
-    }
-
-    fn jail_set(&self, _jail: &str, _params: &[(&str, &str)]) -> Result<()> {
-        Err(unsupported("jail -m"))
-    }
-
-    fn jail_create(&self, _params: &[(&str, &str)]) -> Result<u32> {
-        Err(unsupported("jail -c"))
-    }
-
-    fn jail_cpuset(&self, _jid: u32, _cpus: &str) -> Result<()> {
-        Err(unsupported("cpuset"))
-    }
-
-    fn addr_policy_add(&self, ns: &str, policies: &[(Ipv6Net, u32, u32)]) -> Result<()> {
-        for (prefix, _precedence, label) in policies {
-            let a = args([
-                "-n",
-                ns,
-                "addrlabel",
-                "add",
-                "prefix",
-                &prefix.to_string(),
-                "label",
-                &label.to_string(),
-            ]);
-            let out = self.output("ip", &a, None)?;
-            if !out.success && !out.stderr.contains("File exists") {
-                return Err(failed("ip", &a, &out));
-            }
-        }
-        Ok(())
-    }
-
-    fn jail_remove(&self, _jail: &str) -> Result<()> {
-        Err(unsupported("jail -r"))
-    }
-
-    fn jail_get(&self, _jail: &str, _params: &[&str]) -> Result<BTreeMap<String, String>> {
-        Err(unsupported("jls"))
-    }
-
     // Interfaces and routes (Linux iproute2).
 
     fn interfaces(&self, ns: Option<&str>) -> Result<Vec<String>> {
@@ -461,14 +402,6 @@ impl<R: Runner> Sys for Shell<R> {
     fn bridge_create(&self, name: &str) -> Result<()> {
         self.run("ip", &args(["link", "add", "name", name, "type", "bridge"]))
             .map(drop)
-    }
-
-    fn epair_create(&self) -> Result<Epair> {
-        let n = self.next_veth.fetch_add(1, Ordering::Relaxed);
-        let a = format!("veth{n}a");
-        let b = format!("veth{n}b");
-        self.veth_create(&a, &b)?;
-        Ok(Epair { a, b })
     }
 
     fn interface_destroy(&self, name: &str) -> Result<()> {
@@ -484,8 +417,15 @@ impl<R: Runner> Sys for Shell<R> {
         self.run(
             "ip",
             &args(["link", "set", "dev", member, "master", bridge]),
-        )
-        .map(drop)
+        )?;
+        // Allow hairpin forwarding so a pod connecting to its own service VIP
+        // receives packets bounced back out the same veth port.
+        let _ = self.output(
+            "ip",
+            &args(["link", "set", "dev", member, "type", "bridge_slave", "hairpin", "on"]),
+            None,
+        );
+        Ok(())
     }
 
     fn interface_ether(&self, name: &str) -> Result<String> {
@@ -548,20 +488,6 @@ impl<R: Runner> Sys for Shell<R> {
             }
         }
         Ok(())
-    }
-
-    // Legacy CARP methods (replaced by leader-announced VIP in Phase 4).
-
-    fn carp_set(&self, _interface: &str, _carp: &Carp, _state: Option<CarpState>) -> Result<()> {
-        Err(unsupported("carp_set"))
-    }
-
-    fn carp_state(&self, _interface: &str, _vhid: u8) -> Result<Option<CarpState>> {
-        Err(unsupported("carp_state"))
-    }
-
-    fn carp_remove(&self, _interface: &str, _addr: Ipv4Addr) -> Result<()> {
-        Err(unsupported("carp_remove"))
     }
 
     fn route_add(&self, ns: Option<&str>, dest: Destination, gateway: IpAddr) -> Result<()> {
@@ -669,17 +595,6 @@ impl<R: Runner> Sys for Shell<R> {
             .map(drop)
     }
 
-    // Legacy rctl / FreeBSD jail memory methods (replaced by cgroups v2).
-
-    fn rctl_add(&self, _rule: &RctlRule) -> Result<()> {
-        Err(unsupported("rctl"))
-    }
-
-    fn rctl_remove_jail(&self, _jail: &str) -> Result<()> {
-        Err(unsupported("rctl"))
-    }
-
-
     fn kill(&self, pid: u32) -> Result<()> {
         let a = vec!["-KILL".to_owned(), pid.to_string()];
         let out = self.output("kill", &a, None)?;
@@ -688,10 +603,6 @@ impl<R: Runner> Sys for Shell<R> {
         } else {
             Err(failed("kill", &a, &out))
         }
-    }
-
-    fn rctl_usage(&self, _jail: &str) -> Result<BTreeMap<String, u64>> {
-        Err(unsupported("rctl"))
     }
 
     fn default_interface(&self) -> Result<Option<String>> {
@@ -725,40 +636,6 @@ impl<R: Runner> Sys for Shell<R> {
     fn sysctl_get(&self, name: &str) -> Result<String> {
         self.run("sysctl", &["-n".to_owned(), name.to_owned()])
             .map(|v| v.trim().to_owned())
-    }
-
-    // Legacy pf methods (replaced by nftables in Phases 2-3).
-
-    fn pf_main_rules(&self) -> Result<String> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_states(&self) -> Result<Vec<PfState>> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_connections(&self) -> Result<Vec<PfConn>> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_kill_state(&self, _id: &str) -> Result<()> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_load_anchor(&self, _anchor: &str, _rules: &str) -> Result<()> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_flush_anchor(&self, _anchor: &str) -> Result<()> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_table_replace(&self, _anchor: &str, _table: &str, _addrs: &[IpAddr]) -> Result<()> {
-        Err(unsupported("pfctl"))
-    }
-
-    fn pf_table_show(&self, _anchor: &str, _table: &str) -> Result<Vec<IpAddr>> {
-        Err(unsupported("pfctl"))
     }
 
     // ZFS (OpenZFS on Linux uses the exact same CLI and output format).
@@ -1064,28 +941,6 @@ impl<R: Runner> Sys for Shell<R> {
             .map(drop)
     }
 
-    fn mount_nullfs(&self, source: &str, target: &str, read_only: bool) -> Result<()> {
-        self.mount_bind(source, target, read_only)
-    }
-
-    fn mount_devfs(&self, _target: &str, _ruleset: u32) -> Result<()> {
-        Err(unsupported("mount_devfs"))
-    }
-
-    fn devfs_link(&self, _dev: &str, _name: &str, _target: &str) -> Result<()> {
-        Err(unsupported("devfs_link"))
-    }
-
-    fn mount_pseudo(&self, fstype: &str, target: &str, options: &str) -> Result<()> {
-        let mut a = vec!["-t", fstype];
-        if !options.is_empty() {
-            a.extend(["-o", options]);
-        }
-        a.extend([fstype, target]);
-        let a: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
-        self.run("mount", &a).map(drop)
-    }
-
     fn mount_fs(&self, fstype: &str, source: &str, target: &str, options: &str) -> Result<()> {
         if source.starts_with('-') || source.chars().any(|c| c.is_control()) {
             return Err(Error::Failed {
@@ -1309,6 +1164,91 @@ impl<R: Runner> Sys for Shell<R> {
         self.nft_apply(&script)
     }
 
+    fn interface_rename_in(&self, netns: Option<&str>, name: &str, new_name: &str) -> Result<()> {
+        let mut a = in_netns(netns);
+        a.extend(args(["link", "set", "dev", name, "name", new_name]));
+        self.run("ip", &a).map(drop)
+    }
+
+    fn conntrack_list(&self) -> Result<Vec<Conn>> {
+        let a = args(["-L", "-o", "extended"]);
+        match self.output("conntrack", &a, None) {
+            Ok(out) if out.success => Ok(parse_conntrack(&out.stdout)),
+            Ok(out) if out.stderr.contains("0 flow entries") => Ok(Vec::new()),
+            Err(Error::Spawn { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                // Fall back to /proc/net/nf_conntrack if conntrack-tools is absent.
+                match self.output("cat", &args(["/proc/net/nf_conntrack"]), None) {
+                    Ok(out) if out.success => Ok(parse_conntrack(&out.stdout)),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            Ok(out) => Err(failed("conntrack", &a, &out)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn conntrack_delete_ip(&self, ip: IpAddr) -> Result<()> {
+        let ip_str = ip.to_string();
+        for flag in ["-s", "-d", "-r"] {
+            let a = args(["-D", flag, &ip_str]);
+            match self.output("conntrack", &a, None) {
+                Ok(out) if out.success => {}
+                Ok(out)
+                    if out.stderr.contains("0 flow entries")
+                        || out.stderr.contains("No such file") => {}
+                Err(Error::Spawn { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(());
+                }
+                Ok(out) => return Err(failed("conntrack", &a, &out)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn vip_add(&self, interface: &str, addr: Ipv4Addr) -> Result<()> {
+        let cidr = format!("{addr}/32");
+        self.run("ip", &args(["addr", "replace", &cidr, "dev", interface]))?;
+        // Best-effort gratuitous ARP to update neighboring L2 caches promptly.
+        let addr_s = addr.to_string();
+        let _ = self.output(
+            "arping",
+            &args(["-U", "-c", "1", "-I", interface, &addr_s]),
+            None,
+        );
+        Ok(())
+    }
+
+    fn vip_remove(&self, interface: &str, addr: Ipv4Addr) -> Result<()> {
+        let cidr = format!("{addr}/32");
+        let a = args(["addr", "del", &cidr, "dev", interface]);
+        let out = self.output("ip", &a, None)?;
+        if out.success
+            || out.stderr.contains("Cannot assign requested address")
+            || out.stderr.contains("Address not found")
+            || out.stderr.contains("Cannot find device")
+        {
+            Ok(())
+        } else {
+            Err(failed("ip", &a, &out))
+        }
+    }
+
+    fn vip_has(&self, interface: &str, addr: Ipv4Addr) -> Result<bool> {
+        let a = args(["-o", "-4", "addr", "show", "dev", interface]);
+        let out = self.output("ip", &a, None)?;
+        if !out.success {
+            if out.stderr.contains("does not exist") || out.stderr.contains("Cannot find device") {
+                return Ok(false);
+            }
+            return Err(failed("ip", &a, &out));
+        }
+        let needle = format!(" {addr}/");
+        Ok(out.stdout.lines().any(|l| l.contains(&needle)))
+    }
+
     fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()> {
         self.run("mount", &args(["--bind", source, target]))?;
         if read_only {
@@ -1316,6 +1256,68 @@ impl<R: Runner> Sys for Shell<R> {
         }
         Ok(())
     }
+}
+
+/// Parses Linux `conntrack -L -o extended` or `/proc/net/nf_conntrack` output
+/// into [`Conn`] records (TCP and UDP only).
+fn parse_conntrack(out: &str) -> Vec<Conn> {
+    let mut conns = Vec::new();
+    for line in out.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let proto = match tokens.iter().find(|&&t| t == "tcp" || t == "udp") {
+            Some(&p) => p,
+            None => continue,
+        };
+        let mut src = Vec::new();
+        let mut dst = Vec::new();
+        let mut sport = Vec::new();
+        let mut dport = Vec::new();
+        let mut state = String::new();
+        for &tok in &tokens {
+            if let Some(v) = tok.strip_prefix("src=") {
+                if let Ok(ip) = v.parse::<IpAddr>() {
+                    src.push(ip);
+                }
+            } else if let Some(v) = tok.strip_prefix("dst=") {
+                if let Ok(ip) = v.parse::<IpAddr>() {
+                    dst.push(ip);
+                }
+            } else if let Some(v) = tok.strip_prefix("sport=") {
+                if let Ok(p) = v.parse::<u16>() {
+                    sport.push(p);
+                }
+            } else if let Some(v) = tok.strip_prefix("dport=") {
+                if let Ok(p) = v.parse::<u16>() {
+                    dport.push(p);
+                }
+            } else if state.is_empty()
+                && !tok.starts_with('[')
+                && !tok.contains('=')
+                && tok.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+                && tok.len() >= 3
+            {
+                state = tok.to_owned();
+            }
+        }
+        if src.len() < 2 || dst.len() < 2 || sport.len() < 2 || dport.len() < 2 {
+            continue;
+        }
+        let orig_src = SocketAddr::new(src[0], sport[0]);
+        let orig_dst = SocketAddr::new(dst[0], dport[0]);
+        let rep_src = SocketAddr::new(src[1], sport[1]);
+        let rep_dst = SocketAddr::new(dst[1], dport[1]);
+        let addressed = (orig_dst != rep_src).then_some(orig_dst);
+        let translated = (rep_dst != orig_src).then_some(rep_dst);
+        conns.push(Conn {
+            proto: proto.to_owned(),
+            client: orig_src,
+            translated,
+            server: rep_src,
+            addressed,
+            state,
+        });
+    }
+    conns
 }
 
 /// Mount points from `/proc/self/mounts` (fstab lines: source, mount point,
@@ -1602,6 +1604,7 @@ mod tests {
             ("ip link set dev legion0 mtu 1420 up", ok("")),
             ("ip link add veth0a type veth peer name veth0b", ok("")),
             ("ip link set dev veth0a master legion0", ok("")),
+            ("ip link set dev veth0a type bridge_slave hairpin on", ok("")),
             ("ip link set dev veth0b netns legion-pod1", ok("")),
             (
                 "ip -n legion-pod1 addr replace 10.200.3.17/24 dev veth0b",
@@ -1659,13 +1662,12 @@ mod tests {
             },
         )
         .unwrap();
-        let pair = sh.epair_create().unwrap();
-        assert_eq!((pair.a.as_str(), pair.b.as_str()), ("veth0a", "veth0b"));
-        sh.bridge_add_member("legion0", &pair.a).unwrap();
-        sh.interface_move(&pair.b, "legion-pod1").unwrap();
+        sh.veth_create("veth0a", "veth0b").unwrap();
+        sh.bridge_add_member("legion0", "veth0a").unwrap();
+        sh.interface_move("veth0b", "legion-pod1").unwrap();
         sh.interface_configure(
             Some("legion-pod1"),
-            &pair.b,
+            "veth0b",
             &IfConfig {
                 addr: Some("10.200.3.17/24".parse().unwrap()),
                 addr6: Some("fd00:10:200:3::11/64".parse::<Ipv6Net>().unwrap()),
@@ -2115,6 +2117,56 @@ nread    nwritten reads    writes   wtime    wlentime wupdate  rtime    rlentime
             Some(4_096)
         );
         assert_eq!(sh.zfs_send_resume_size("tok-1").unwrap(), Some(524_288));
+    }
+
+    #[test]
+    fn conntrack_parses_nat_and_deletes_ip() {
+        let sample = "\
+ipv4     2 tcp      6 431999 ESTABLISHED src=10.200.0.3 dst=10.201.0.3 sport=30236 dport=3000 src=10.200.0.5 dst=10.200.0.1 sport=3000 dport=56952 [ASSURED] mark=2 use=1
+ipv6    10 udp     17 29 src=fd00:10:200:0::3 dst=fd00:10:201::3 sport=41000 dport=53 src=fd00:10:200:0::5 dst=fd00:10:200:0::3 sport=5353 dport=41000 mark=0 use=1
+ipv4     2 icmp     1 29 src=10.200.0.3 dst=8.8.8.8 type=8 code=0 id=1 src=8.8.8.8 dst=192.168.1.5 type=0 code=0 id=1
+";
+        let sh = Script::shell(vec![
+            ("conntrack -L -o extended", ok(sample)),
+            ("conntrack -D -s 10.200.0.5", ok("1 flow entries have been deleted.\n")),
+            ("conntrack -D -d 10.200.0.5", err("conntrack v1.4.8: 0 flow entries have been deleted.\n")),
+            ("conntrack -D -r 10.200.0.5", ok("1 flow entries have been deleted.\n")),
+        ]);
+        let conns = sh.conntrack_list().unwrap();
+        assert_eq!(conns.len(), 2);
+        assert_eq!(conns[0].proto, "tcp");
+        assert_eq!(conns[0].client, "10.200.0.3:30236".parse().unwrap());
+        assert_eq!(conns[0].server, "10.200.0.5:3000".parse().unwrap());
+        assert_eq!(conns[0].addressed, Some("10.201.0.3:3000".parse().unwrap()));
+        assert_eq!(conns[0].translated, Some("10.200.0.1:56952".parse().unwrap()));
+        assert_eq!(conns[0].state, "ESTABLISHED");
+        assert_eq!(conns[1].proto, "udp");
+        assert_eq!(conns[1].addressed, Some("[fd00:10:201::3]:53".parse().unwrap()));
+        assert_eq!(conns[1].translated, None);
+        sh.conntrack_delete_ip(Ipv4Addr::new(10, 200, 0, 5).into()).unwrap();
+    }
+
+    #[test]
+    fn vip_add_check_remove_and_netns_rename() {
+        let sh = Script::shell(vec![
+            ("ip addr replace 192.0.2.100/32 dev eth0", ok("")),
+            ("arping -U -c 1 -I eth0 192.0.2.100", ok("")),
+            (
+                "ip -o -4 addr show dev eth0",
+                ok("2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n2: eth0    inet 192.0.2.100/32 scope global eth0\n"),
+            ),
+            ("ip addr del 192.0.2.100/32 dev eth0", ok("")),
+            ("ip addr del 192.0.2.100/32 dev eth0", err("RTNETLINK answers: Cannot assign requested address\n")),
+            ("ip -o -4 addr show dev eth0", ok("2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n")),
+            ("ip -n pod1 link set dev vp1 name eth0", ok("")),
+        ]);
+        let vip = Ipv4Addr::new(192, 0, 2, 100);
+        sh.vip_add("eth0", vip).unwrap();
+        assert!(sh.vip_has("eth0", vip).unwrap());
+        sh.vip_remove("eth0", vip).unwrap();
+        sh.vip_remove("eth0", vip).unwrap();
+        assert!(!sh.vip_has("eth0", vip).unwrap());
+        sh.interface_rename_in(Some("pod1"), "vp1", "eth0").unwrap();
     }
 
     #[test]

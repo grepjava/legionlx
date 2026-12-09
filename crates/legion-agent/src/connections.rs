@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
-use legion_sys::PfConn;
+use legion_sys::Conn;
 use serde::{Deserialize, Serialize};
 
 /// One connection, as the manager reads it (`legion_manager::connections`).
@@ -29,7 +29,7 @@ pub struct Seen {
 /// it crosses, IPv6 pod, service and mesh addresses written as their IPv4
 /// twins, and only those with a pod at an end: the host's own are not the
 /// cluster's business.
-pub fn seen(conns: Vec<PfConn>) -> Vec<Seen> {
+pub fn seen(conns: Vec<Conn>) -> Vec<Seen> {
     let fold = |a: SocketAddr| match a.ip() {
         IpAddr::V6(v6) => legion_net::v4(v6).map_or(a, |v4| SocketAddr::new(v4.into(), a.port())),
         IpAddr::V4(_) => a,
@@ -67,9 +67,9 @@ pub(crate) async fn send(
 ) -> Result<(), tonic::Status> {
     use legion_proto::v1::SessionFrame;
     use legion_proto::v1::session_frame::Frame;
-    let conns = crate::task::blocking(&volumes.sys, |sys| sys.pf_connections())
+    let conns = crate::task::blocking(&volumes.sys, |sys| sys.conntrack_list())
         .await
-        .map_err(|e| tonic::Status::unavailable(format!("reading pf's states: {e}")))?;
+        .map_err(|e| tonic::Status::unavailable(format!("reading conntrack flows: {e}")))?;
     let json = serde_json::to_vec(&seen(conns))
         .map_err(|e| tonic::Status::internal(format!("the connections: {e}")))?;
     for frame in [Frame::Stdout(json), Frame::ExitCode(0)] {
@@ -86,8 +86,8 @@ mod tests {
         s.parse().unwrap()
     }
 
-    fn conn(client: &str, server: &str) -> PfConn {
-        PfConn {
+    fn conn(client: &str, server: &str) -> Conn {
+        Conn {
             proto: "tcp".into(),
             client: a(client),
             translated: None,
@@ -102,16 +102,16 @@ mod tests {
         let seen = seen(vec![
             // To a service's address: the redirect's state, then the
             // hairpin NAT's.
-            PfConn {
+            Conn {
                 addressed: Some(a("10.201.0.3:3000")),
                 ..conn("10.200.0.3:30236", "10.200.0.5:3000")
             },
-            PfConn {
+            Conn {
                 translated: Some(a("10.200.0.1:56952")),
                 ..conn("10.200.0.3:30236", "10.200.0.5:3000")
             },
             // Over IPv6, to a service's address.
-            PfConn {
+            Conn {
                 addressed: Some(a("[fd00:10:201::3]:3000")),
                 ..conn("[fd00:10:200:0::3]:41000", "[fd00:10:200:0::5]:3000")
             },
@@ -119,7 +119,7 @@ mod tests {
             conn("192.168.100.219:22", "192.168.100.18:53778"),
             conn("[fd00::1]:22", "[fd00::2]:5000"),
             // From outside, to a published port.
-            PfConn {
+            Conn {
                 addressed: Some(a("192.168.100.219:8080")),
                 ..conn("192.168.100.100:55434", "10.200.0.3:80")
             },

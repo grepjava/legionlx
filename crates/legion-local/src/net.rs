@@ -1,19 +1,20 @@
 //! Networking for `legion local run --vnet`, as a Legion node gives a pod, with
-//! Legion's own `PodNetwork`: an epair whose host end joins a bridge and
-//! whose other end moves into the pod's jail, with the bridge as its
-//! default route. The bridge is the local mode's own, `legionlocal0` on 10.77.0.0/16 or
-//! what `--pod-subnet` gives (not 10.88.0.0/16, Podman's default network),
-//! IPv4 only and with Ethernet's MTU, so that a host that is also a Legion
-//! node keeps its `legion0` to itself. NAT to the outside and
-//! published ports are pf rules in anchors under `legion-local/`, which the
-//! host's pf.conf must call.
+//! Legion's own `PodNetwork`: a `veth` pair whose host end joins `legionlocal0`
+//! and whose peer moves into the pod's Linux network namespace as `eth0`, with
+//! the bridge as its default route. The bridge is the local mode's own,
+//! `legionlocal0` on 10.77.0.0/16 or what `--pod-subnet` gives (not
+//! 10.88.0.0/16, Podman's default network), IPv4 only and with Ethernet's MTU,
+//! so a host that is also a Legion node keeps `legion0` to itself. Outbound
+//! NAT (`table inet legion_local_nat`) and per-pod published ports
+//! (`table inet ll_<id>`) are managed atomically via Linux nftables.
 //!
-//! Addresses are the host's, whatever state directory a container's is
-//! in: each one taken is a file in [`LEASES`] naming the pod's jail, and
-//! an address whose jail is gone is free again.
+//! Addresses are the host's, whatever state directory a container's is in:
+//! each one taken is a file in [`LEASES`] naming the pod's network namespace,
+//! and an address whose netns is gone is free again.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -56,15 +57,11 @@ pub fn parse_subnet(text: &str) -> Result<Ipv4Net, String> {
     }
     Ok(net)
 }
-/// Where addresses taken are kept; gone at boot, as the jails are.
+
+/// Where addresses taken are kept; gone at boot, as network namespaces are.
 pub const LEASES: &str = "/var/run/legion-local/net";
-/// What the host's pf.conf must hold for the local mode's anchors to be used.
-pub const HOOKS: [&str; 3] = [
-    "nat-anchor \"legion-local/*\"",
-    "rdr-anchor \"legion-local/*\"",
-    "anchor \"legion-local/*\"",
-];
-const NAT_ANCHOR: &str = "legion-local/nat";
+pub const NFT_FAMILY: &str = "inet";
+pub const NAT_TABLE: &str = "legion_local_nat";
 
 /// The local mode's bridge, as Legion's pod network code makes it.
 pub fn network() -> PodNetwork {
@@ -150,39 +147,33 @@ impl Port {
     }
 }
 
-/// The hooks the host's main pf ruleset lacks.
-pub fn missing_hooks(main_rules: &str) -> Vec<&'static str> {
-    legion_net::lb::missing_hooks_of(main_rules, "legion-local/*", HOOKS)
-}
-
-/// The interface that `route -n get` says an address in the local mode's subnet
-/// goes out of, if a route other than the default one covers it.
+/// The interface that Linux `ip -4 route get <probe>` says a specific (non-default)
+/// route covers for the local mode's subnet.
 pub fn subnet_route(route_get: &str) -> Option<&str> {
-    let field = |name: &str| {
-        route_get
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix(name))
-            .map(str::trim)
-            .next()
-    };
-    match field("destination:") {
-        None | Some("default") | Some("0.0.0.0") => None,
-        Some(_) => field("interface:"),
+    let first = route_get.lines().next()?;
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    // A route via a gateway (`... via <gw> dev <if>`) is the default route;
+    // a direct/on-link route without `via` (or explicit non-default route on
+    // another interface like a VPN tunnel) has `dev <iface>`.
+    if tokens.contains(&"via") {
+        return None;
     }
+    tokens.windows(2).find(|w| w[0] == "dev").map(|w| w[1])
 }
 
 /// Fails if another interface, a VPN's or a network another tool made,
 /// already routes the local mode's subnet: the pods' traffic would go there
 /// instead.
 pub fn check_subnet() -> Result<(), Error> {
-    #[cfg(target_os = "freebsd")]
+    #[cfg(target_os = "linux")]
     {
         let subnet = subnet();
         let probe = Ipv4Addr::from(u32::from(subnet.addr) + 2).to_string();
-        let out = std::process::Command::new("/sbin/route")
-            .args(["-n", "get", &probe])
-            .output()?;
-        if let Some(other) = subnet_route(&String::from_utf8_lossy(&out.stdout))
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["-4", "route", "get", &probe])
+            .output()
+            && out.status.success()
+            && let Some(other) = subnet_route(&String::from_utf8_lossy(&out.stdout))
             && other != BRIDGE
         {
             return Err(Error::Runtime(format!(
@@ -194,76 +185,119 @@ pub fn check_subnet() -> Result<(), Error> {
     Ok(())
 }
 
-/// Makes the bridge, turns on forwarding and loads the NAT rules: what
-/// every pod on the bridge needs. Fails, saying what to add, if pf.conf
-/// does not call the local mode's anchors.
+/// Makes the bridge, turns on IPv4 forwarding, and loads the outbound NAT
+/// nftables table (`table inet legion_local_nat`).
 pub fn ensure(sys: &dyn Sys) -> Result<(), Error> {
-    let main = sys.pf_main_rules().map_err(|e| {
-        Error::Runtime(format!(
-            "--vnet networking needs pf(4), with the local mode's anchors: {e}"
-        ))
-    })?;
-    let missing = missing_hooks(&main);
-    if !missing.is_empty() {
-        return Err(Error::Runtime(format!(
-            "--vnet networking needs pf.conf to call the local mode's anchors: add\n    {}\nwith the NAT and redirect anchors before any filter rule, then run `pfctl -f /etc/pf.conf` (or use --network none)",
-            missing.join("\n    ")
-        )));
-    }
     network().ensure_bridge(sys)?;
-    if sys.sysctl_get("net.inet.ip.forwarding").ok().as_deref() != Some("1") {
-        sys.sysctl_set("net.inet.ip.forwarding", "1")?;
+    if sys.sysctl_get("net.ipv4.ip_forward").ok().as_deref() != Some("1") {
+        sys.sysctl_set("net.ipv4.ip_forward", "1")?;
     }
     match sys.default_interface()? {
-        Some(egress) => sys.pf_load_anchor(NAT_ANCHOR, &nat_rules(&egress))?,
-        // No way out to translate for; the pods still reach the host.
-        None => sys.pf_flush_anchor(NAT_ANCHOR)?,
+        Some(egress) => sys.nft_apply(&nat_rules(&egress))?,
+        // No way out to translate for; pods still reach the host.
+        None => sys.nft_delete_table(NFT_FAMILY, NAT_TABLE)?,
     }
     Ok(())
 }
 
 pub fn nat_rules(egress: &str) -> String {
     let subnet = subnet();
-    format!("nat on {egress} inet from {subnet} to ! {subnet} -> ({egress})\n")
+    format!(
+        "add table {NFT_FAMILY} {NAT_TABLE}\n\
+         flush table {NFT_FAMILY} {NAT_TABLE}\n\
+         table {NFT_FAMILY} {NAT_TABLE} {{\n\
+             chain postrouting {{\n\
+                 type nat hook postrouting priority srcnat; policy accept;\n\
+                 oifname \"{egress}\" ip saddr {subnet} ip daddr != {subnet} masquerade\n\
+             }}\n\
+         }}\n"
+    )
 }
 
-/// The pf rules publishing `ports` of the pod at `ip`. They leave the
-/// bridge out: a pod reaches another by its address. With no address
-/// given, a port is published on the host's own addresses, as Docker
-/// does: `(self)` follows them as they change. A host that routes
-/// does not hand a pod what is on its way to another machine.
-pub fn rdr_rules(ip: Ipv4Addr, ports: &[Port]) -> String {
-    ports
-        .iter()
-        .map(|p| {
-            format!(
-                "rdr pass on ! {BRIDGE} inet proto {} from any to {} port {} -> {ip} port {}\n",
-                p.proto.as_str(),
-                p.host_ip.map_or("(self)".to_owned(), |a| a.to_string()),
-                p.host,
-                p.container
-            )
-        })
-        .collect()
+/// Per-pod nftables table name for published ports (`ll_<tail>`).
+pub fn pod_table(pod: &str) -> String {
+    let tail = &pod[pod.len().saturating_sub(12)..];
+    let clean: String = tail
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("ll_{clean}")
 }
 
-/// The host end of a pod's epair: `jp` and the last 12 characters of its
-/// id, within the 15-character limit.
+/// The nftables rules publishing `ports` of the pod at `ip` into its own
+/// dedicated table (`table inet ll_<tail>`).
+pub fn rdr_rules(pod: &str, ip: Ipv4Addr, ports: &[Port]) -> String {
+    let table = pod_table(pod);
+    let mut r = String::new();
+    let _ = writeln!(r, "add table {NFT_FAMILY} {table}");
+    let _ = writeln!(r, "flush table {NFT_FAMILY} {table}");
+    let _ = writeln!(r, "table {NFT_FAMILY} {table} {{");
+    let _ = writeln!(r, "    chain prerouting {{");
+    let _ = writeln!(
+        r,
+        "        type nat hook prerouting priority dstnat; policy accept;"
+    );
+    for p in ports {
+        let proto = p.proto.as_str();
+        match p.host_ip {
+            Some(addr) => {
+                let _ = writeln!(
+                    r,
+                    "        iifname != \"{BRIDGE}\" ip daddr {addr} {proto} dport {} dnat ip to {ip}:{}",
+                    p.host, p.container
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    r,
+                    "        iifname != \"{BRIDGE}\" meta nfproto ipv4 fib daddr type local {proto} dport {} dnat ip to {ip}:{}",
+                    p.host, p.container
+                );
+            }
+        }
+    }
+    let _ = writeln!(r, "    }}");
+    let _ = writeln!(r, "    chain output {{");
+    let _ = writeln!(
+        r,
+        "        type nat hook output priority -100; policy accept;"
+    );
+    for p in ports {
+        let proto = p.proto.as_str();
+        match p.host_ip {
+            Some(addr) => {
+                let _ = writeln!(
+                    r,
+                    "        ip daddr {addr} {proto} dport {} dnat ip to {ip}:{}",
+                    p.host, p.container
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    r,
+                    "        meta nfproto ipv4 fib daddr type local {proto} dport {} dnat ip to {ip}:{}",
+                    p.host, p.container
+                );
+            }
+        }
+    }
+    let _ = writeln!(r, "    }}");
+    let _ = writeln!(r, "}}");
+    r
+}
+
+/// The host end of a pod's `veth`: `ll` and the last 12 characters of its id.
 pub fn host_interface(pod: &str) -> String {
     network().host_interface(pod)
 }
 
-fn anchor(pod: &str) -> String {
-    format!("legion-local/{}", &pod[pod.len().saturating_sub(12)..])
-}
-
-/// Gives the pod (its jail named `pod`) the address `ip` on the bridge,
-/// and publishes `ports` to it.
+/// Gives the pod (its netns named `pod`) the address `ip` on the bridge, and
+/// publishes `ports` to it.
 pub fn attach(sys: &dyn Sys, pod: &str, ip: Ipv4Addr, ports: &[Port]) -> Result<(), Error> {
     let net = network();
     net.attach(sys, pod, pod, ip)?;
     if !ports.is_empty()
-        && let Err(e) = sys.pf_load_anchor(&anchor(pod), &rdr_rules(ip, ports))
+        && let Err(e) = sys.nft_apply(&rdr_rules(pod, ip, ports))
     {
         let _ = net.detach(sys, pod);
         return Err(e.into());
@@ -271,20 +305,20 @@ pub fn attach(sys: &dyn Sys, pod: &str, ip: Ipv4Addr, ports: &[Port]) -> Result<
     Ok(())
 }
 
-/// Takes the pod's ports and epair away, wherever its jail end is. Both
-/// are tried; failing, the pod's address must stay taken, as its
-/// redirects may still be there for whoever had it next.
+/// Takes the pod's ports and `veth` away, wherever its peer end is. Both are
+/// tried; failing, the pod's address must stay taken, as its redirects may
+/// still be there for whoever gets it next.
 pub fn detach(sys: &dyn Sys, pod: &str) -> Result<(), Error> {
     let ports = sys
-        .pf_flush_anchor(&anchor(pod))
+        .nft_delete_table(NFT_FAMILY, &pod_table(pod))
         .map_err(|e| Error::Runtime(format!("removing the ports of pod {pod}: {e}")));
-    let epair = network()
+    let veth = network()
         .detach(sys, pod)
-        .map_err(|e| Error::Runtime(format!("removing the epair of pod {pod}: {e}")));
-    ports.and(epair)
+        .map_err(|e| Error::Runtime(format!("removing the veth of pod {pod}: {e}")));
+    ports.and(veth)
 }
 
-/// The addresses taken on the bridge, one file each, naming the pod's jail
+/// The addresses taken on the bridge, one file each, naming the pod's netns
 /// and its published ports.
 pub struct Leases {
     dir: PathBuf,
@@ -297,7 +331,7 @@ pub struct Locked<'a> {
 }
 
 struct Lease {
-    jail: String,
+    netns: String,
     ports: Vec<Port>,
 }
 
@@ -320,10 +354,10 @@ impl Leases {
         self.dir.join(ip.to_string())
     }
 
-    /// Gives `ip` back, if the pod in `jail` still holds it.
-    pub fn release(&self, ip: Ipv4Addr, jail: &str) -> Result<(), Error> {
+    /// Gives `ip` back, if the pod in `netns` still holds it.
+    pub fn release(&self, ip: Ipv4Addr, netns: &str) -> Result<(), Error> {
         let _held = self.lock()?;
-        if read(&self.path(ip)).is_some_and(|l| l.jail == jail) {
+        if read(&self.path(ip)).is_some_and(|l| l.netns == netns) {
             std::fs::remove_file(self.path(ip))?;
         }
         Ok(())
@@ -331,21 +365,22 @@ impl Leases {
 }
 
 impl Locked<'_> {
-    /// The leases whose jails are still there. One whose jail is gone, as
-    /// when it was removed outside the local mode, is dropped with its pf rules and
-    /// epair, which would otherwise still take its ports.
+    /// The leases whose network namespaces are still there. One whose netns is
+    /// gone (removed outside local mode) is dropped with its nftables table and
+    /// `veth`, which would otherwise still occupy its ports.
     fn live(&self, sys: &dyn Sys) -> Result<Vec<(Ipv4Addr, Lease)>, Error> {
-        self.live_with(sys, |jail| detach(sys, jail))
+        self.live_with(sys, |ns| detach(sys, ns))
     }
 
-    /// [`Self::live`], taking a gone jail's pf rules and epair away with
-    /// `teardown`. One that fails keeps the lease, and the address with it,
-    /// to try again next time.
+    /// [`Self::live`], taking a gone pod's nftables table and `veth` away with
+    /// `teardown`. One that fails keeps the lease, and the address with it, to
+    /// try again next time.
     fn live_with(
         &self,
         sys: &dyn Sys,
         teardown: impl Fn(&str) -> Result<(), Error>,
     ) -> Result<Vec<(Ipv4Addr, Lease)>, Error> {
+        let active: BTreeSet<String> = sys.netns_list()?.into_iter().collect();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.leases.dir)? {
             let entry = entry?;
@@ -355,12 +390,8 @@ impl Locked<'_> {
             let Some(lease) = read(&entry.path()) else {
                 continue;
             };
-            // Only a jail known to be gone frees its address.
-            if matches!(
-                sys.jail_get(&lease.jail, &[]),
-                Err(legion_sys::Error::NotFound(_))
-            ) && teardown(&lease.jail).is_ok()
-            {
+            // Only a netns known to be gone frees its address.
+            if !active.contains(&lease.netns) && teardown(&lease.netns).is_ok() {
                 let _ = std::fs::remove_file(entry.path());
             } else {
                 out.push((ip, lease));
@@ -375,8 +406,8 @@ impl Locked<'_> {
         let net = network();
         match self.live(sys)?.iter().find(|(ip, _)| !net.contains(*ip)) {
             Some((ip, lease)) => Err(Error::Runtime(format!(
-                "jail {} has {ip}, outside the pod network {}: stop it first, or give the --pod-subnet it runs on",
-                lease.jail,
+                "pod {} has {ip}, outside the pod network {}: stop it first, or give the --pod-subnet it runs on",
+                lease.netns,
                 subnet()
             ))),
             None => Ok(()),
@@ -402,10 +433,10 @@ impl Locked<'_> {
                 .find(|p| lease.ports.iter().any(|q| p.clashes(q)))
             {
                 return Err(Error::Runtime(format!(
-                    "port {}/{} is published already, by jail {}",
+                    "port {}/{} is published already, by pod {}",
                     p.host,
                     p.proto.as_str(),
-                    lease.jail
+                    lease.netns
                 )));
             }
         }
@@ -419,9 +450,9 @@ impl Locked<'_> {
             .ok_or_else(|| Error::Runtime(format!("no address left in {subnet}")))
     }
 
-    /// Records `ip` as the pod's in `jail`.
-    pub fn record(&self, ip: Ipv4Addr, jail: &str, ports: &[Port]) -> Result<(), Error> {
-        let mut text = format!("{jail}\n");
+    /// Records `ip` as the pod's in `netns`.
+    pub fn record(&self, ip: Ipv4Addr, netns: &str, ports: &[Port]) -> Result<(), Error> {
+        let mut text = format!("{netns}\n");
         for p in ports {
             text.push_str(&format!("{p}\n"));
         }
@@ -433,9 +464,9 @@ impl Locked<'_> {
 fn read(path: &Path) -> Option<Lease> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
-    let jail = lines.next()?.to_owned();
+    let netns = lines.next()?.to_owned();
     let ports = lines.filter_map(|l| l.parse().ok()).collect();
-    Some(Lease { jail, ports })
+    Some(Lease { netns, ports })
 }
 
 #[cfg(test)]
@@ -446,17 +477,18 @@ mod tests {
 
     #[test]
     fn another_interface_routing_the_subnet_is_found() {
-        let get = |dest: &str, iface: &str| {
-            format!(
-                "   route to: 10.77.0.2\ndestination: {dest}\n       mask: 255.255.0.0\n        fib: 0\n  interface: {iface}\n      flags: <UP,DONE>\n"
-            )
-        };
         assert_eq!(
-            subnet_route(&get("10.77.0.0", "legionlocal0")),
+            subnet_route("10.77.0.2 dev legionlocal0 src 10.77.0.1 uid 0"),
             Some("legionlocal0")
         );
-        assert_eq!(subnet_route(&get("10.0.0.0", "tun0")), Some("tun0"));
-        assert_eq!(subnet_route(&get("default", "re0")), None);
+        assert_eq!(
+            subnet_route("10.77.0.2 dev tun0 src 10.77.0.5 uid 0"),
+            Some("tun0")
+        );
+        assert_eq!(
+            subnet_route("10.77.0.2 via 192.168.1.1 dev eth0 src 192.168.1.50 uid 0"),
+            None
+        );
         assert_eq!(subnet_route(""), None);
     }
 
@@ -469,23 +501,15 @@ mod tests {
         );
         let p: Port = "127.0.0.1:53:5353/udp".parse().unwrap();
         assert_eq!(p.to_string(), "127.0.0.1:53:5353/udp");
-        // Every address of the host, which pf calls `(self)`.
         let p: Port = "0.0.0.0:8080:80".parse().unwrap();
         assert_eq!(p.host_ip, None);
-        assert!(rdr_rules(Ipv4Addr::new(10, 77, 0, 2), &[p]).contains("to (self) port 8080"));
+        assert!(
+            rdr_rules("pod1", Ipv4Addr::new(10, 77, 0, 2), &[p])
+                .contains("fib daddr type local tcp dport 8080 dnat ip to 10.77.0.2:80")
+        );
         for bad in ["80", "a:80", "0:80", "1:2:3:4", "8080:80/sctp", "x:1:2"] {
             assert!(bad.parse::<Port>().is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn hooks_are_found_in_the_main_ruleset() {
-        let main = "nat-anchor \"legion/*\" all\nnat-anchor \"legion-local/*\" all\nanchor \"legion-local/*\" all\n";
-        assert_eq!(missing_hooks(main), [HOOKS[1]]);
-        let sys = FakeSys::new();
-        sys.set_main_rules(main);
-        let err = ensure(&sys).unwrap_err().to_string();
-        assert!(err.contains("rdr-anchor \"legion-local/*\""), "{err}");
     }
 
     #[test]
@@ -511,7 +535,7 @@ mod tests {
     fn a_pod_on_another_network_keeps_the_bridge_until_it_is_gone() {
         let t = tempfile::tempdir().unwrap();
         let sys = FakeSys::new();
-        sys.add_jail("old", true);
+        sys.netns_create("old").unwrap();
         let leases = Leases::new(t.path());
         let held = leases.lock().unwrap();
         held.record(Ipv4Addr::new(10, 79, 0, 2), "old", &[])
@@ -522,10 +546,10 @@ mod tests {
             "{err}"
         );
         // Gone, it is no reason to refuse.
-        sys.remove_jail("old");
+        sys.netns_delete("old").unwrap();
         held.same_network(&sys).unwrap();
         // And one on this network never was.
-        sys.add_jail("new", true);
+        sys.netns_create("new").unwrap();
         held.record(Ipv4Addr::new(10, 77, 0, 2), "new", &[])
             .unwrap();
         held.same_network(&sys).unwrap();
@@ -534,19 +558,21 @@ mod tests {
     #[test]
     fn pods_get_an_address_a_route_and_their_ports() {
         let sys = FakeSys::new();
-        sys.set_main_rules(&HOOKS.join("\n"));
-        sys.set_default_interface("re0");
+        sys.set_default_interface("eth0");
         ensure(&sys).unwrap();
-        assert_eq!(sys.sysctl("net.inet.ip.forwarding").as_deref(), Some("1"));
-        assert_eq!(
-            sys.anchor(NAT_ANCHOR).unwrap(),
-            "nat on re0 inet from 10.77.0.0/16 to ! 10.77.0.0/16 -> (re0)\n"
+        assert_eq!(sys.sysctl("net.ipv4.ip_forward").as_deref(), Some("1"));
+        let nat = sys.nft_table(NFT_FAMILY, NAT_TABLE).unwrap();
+        assert!(
+            nat.contains(
+                "oifname \"eth0\" ip saddr 10.77.0.0/16 ip daddr != 10.77.0.0/16 masquerade"
+            ),
+            "{nat}"
         );
 
         let tmp = tempfile::tempdir().unwrap();
         let leases = Leases::new(tmp.path());
         let pod = "0123456789abcdef0123";
-        sys.add_jail(pod, true);
+        sys.netns_create(pod).unwrap();
         let ports = ["8080:80".parse().unwrap()];
         let held = leases.lock().unwrap();
         let ip = held.allocate(&sys, &ports).unwrap();
@@ -562,9 +588,13 @@ mod tests {
                 .contains_key(&legion_sys::Destination::Default6),
             "no IPv6 route"
         );
-        assert_eq!(
-            sys.anchor("legion-local/89abcdef0123").unwrap(),
-            "rdr pass on ! legionlocal0 inet proto tcp from any to (self) port 8080 -> 10.77.0.2 port 80\n"
+        let tbl = pod_table(pod);
+        let rdr = sys.nft_table(NFT_FAMILY, &tbl).unwrap();
+        assert!(
+            rdr.contains(
+                "iifname != \"legionlocal0\" meta nfproto ipv4 fib daddr type local tcp dport 8080 dnat ip to 10.77.0.2:80"
+            ),
+            "{rdr}"
         );
 
         // The next pod gets the next address, and not the same port.
@@ -587,30 +617,24 @@ mod tests {
         leases.release(ip, "someone-else").unwrap();
         assert!(tmp.path().join("10.77.0.2").exists());
 
-        // A lease whose jail is gone, but whose pf rules or epair cannot be
-        // taken away, keeps its address and ports: its redirects would
-        // reach the next pod given it.
-        sys.remove_jail(pod);
+        // A lease whose netns is gone, but whose nftables table or veth cannot
+        // be taken away, keeps its address and ports.
+        sys.netns_delete(pod).unwrap();
         {
             let held = leases.lock().unwrap();
             let live = held
-                .live_with(&sys, |_| Err(Error::Runtime("pfctl: busy".to_owned())))
+                .live_with(&sys, |_| Err(Error::Runtime("nft: busy".to_owned())))
                 .unwrap();
-            assert!(live.iter().any(|(i, l)| *i == ip && l.jail == pod));
+            assert!(live.iter().any(|(i, l)| *i == ip && l.netns == pod));
             assert!(tmp.path().join("10.77.0.2").exists());
-            assert!(sys.anchor("legion-local/89abcdef0123").is_some());
+            assert!(sys.nft_table(NFT_FAMILY, &tbl).is_some());
         }
 
-        // Once they go, it is free again, its ports and epair with it.
+        // Once they go, it is free again, its ports and veth with it.
         assert_eq!(leases.lock().unwrap().allocate(&sys, &[]).unwrap(), ip);
         assert!(!tmp.path().join("10.77.0.2").exists());
         assert!(sys.interface(&host_interface(pod)).is_none());
-        assert_eq!(
-            sys.anchor("legion-local/89abcdef0123")
-                .as_deref()
-                .unwrap_or(""),
-            ""
-        );
+        assert!(sys.nft_table(NFT_FAMILY, &tbl).is_none());
         leases.release(ip, pod).unwrap();
     }
 }

@@ -1041,29 +1041,15 @@ async fn load_balancing(
 ) {
     use legion_net::lb::{self, Exits, LoadBalancer, Port, Proto, Service};
 
-    let checks = task::blocking(&sys, |sys| {
-        if let Err(e) = sys.sysctl_set("net.inet.ip.forwarding", "1") {
-            tracing::warn!("enabling IP forwarding: {e}; VIPs and NAT will not work");
+    task::blocking(&sys, |sys| {
+        if let Err(e) = sys.sysctl_set("net.ipv4.ip_forward", "1") {
+            tracing::warn!("enabling IPv4 forwarding: {e}; VIPs and NAT will not work");
         }
-        if let Err(e) = sys.sysctl_set("net.inet6.ip6.forwarding", "1") {
+        if let Err(e) = sys.sysctl_set("net.ipv6.conf.all.forwarding", "1") {
             tracing::warn!("enabling IPv6 forwarding: {e}; pods' IPv6 will not leave the node");
-        }
-        match sys.pf_main_rules() {
-            Ok(rules) => lb::missing_hooks(&rules),
-            Err(e) => {
-                tracing::warn!("reading pf's main ruleset: {e}");
-                Vec::new()
-            }
         }
     })
     .await;
-    if !checks.is_empty() {
-        tracing::warn!(
-            "pf's main ruleset does not call Legion's anchors, so VIPs, published ports \
-             and NAT for pods do nothing; add to /etc/pf.conf and reload: {}",
-            checks.join("; ")
-        );
-    }
 
     // Nothing is loaded before the endpoints are known: against the empty
     // set a receiver starts with, the anchor would lose every VIP and
@@ -1111,13 +1097,11 @@ async fn load_balancing(
                 ready: e.ready.clone(),
                 alive: e.alive.clone(),
                 address: e.load_balancer.as_ref().map(|l| l.address),
-                carp: e.load_balancer.as_ref().and_then(|l| {
-                    Some(legion_sys::Carp {
-                        vhid: l.vhid,
-                        addr: l.address,
-                        password: l.password.clone(),
-                        advskew: *l.skews.get(&node)?,
-                    })
+                lb_role: e.load_balancer.as_ref().and_then(|l| {
+                    match *l.skews.get(&node)? {
+                        0 => Some(lb::LbRole::Primary),
+                        _ => Some(lb::LbRole::Backup),
+                    }
                 }),
             })
             .collect();
@@ -1152,7 +1136,7 @@ async fn load_balancing(
         retry = match result {
             Ok(()) => false,
             Err(e) => {
-                tracing::warn!("programming pf for services: {e}; retrying");
+                tracing::warn!("programming nftables for services: {e}; retrying");
                 // Start over: the anchor's state is unknown.
                 balancer.forget();
                 true
@@ -1264,7 +1248,7 @@ async fn policing_loop(
                 false
             }
             Err(e) => {
-                tracing::warn!("programming pf for network policy: {e}; retrying");
+                tracing::warn!("programming nftables for network policy: {e}; retrying");
                 guarding.passed(policing::Pass {
                     guarded: BTreeMap::new(),
                     error: Some(e.to_string()),
@@ -1283,8 +1267,8 @@ async fn policing_loop(
 /// which a pass-by-default ruleset does not notice.
 fn filter_bridges(sys: &dyn Sys) -> Result<(), String> {
     for name in [
-        "net.link.bridge.pfil_member",
-        "net.link.bridge.pfil_local_phys",
+        "net.bridge.bridge-nf-call-iptables",
+        "net.bridge.bridge-nf-call-ip6tables",
     ] {
         sys.sysctl_set(name, "1")
             .map_err(|e| format!("setting {name}: {e}"))?;
@@ -1312,15 +1296,14 @@ async fn quota_loop<R: Runtime, C: Control>(
 /// as the agent runs, with its tasks' use every `usage_period`.
 /// Load balancer addresses this node took up as CARP virtual hosts: each
 /// with its interface and vhid.
-type CarpHeld = Arc<std::sync::Mutex<Vec<(std::net::Ipv4Addr, String, u8)>>>;
-/// Their CARP states as last read: `master`, `backup` or `init`.
+type CarpHeld = Arc<std::sync::Mutex<Vec<(std::net::Ipv4Addr, String, legion_net::lb::LbRole)>>>;
+/// Their states as last read: `master`, `backup`, or `init`.
 type CarpStates = Arc<std::sync::Mutex<Vec<(std::net::Ipv4Addr, String)>>>;
 
-/// How often the CARP states of this node's load balancer addresses are
-/// read: CARP moves an address on its own, between the balancer's passes.
+/// How often the states of this node's floating load balancer addresses are checked.
 const CARP_WATCH: Duration = Duration::from_secs(5);
 
-/// Reads the CARP state of each load balancer address this node took up,
+/// Reads the state of each load balancer address tracked on this node,
 /// for its heartbeats to report which node holds each.
 async fn carp_watch(sys: Arc<dyn Sys>, held: CarpHeld, states: CarpStates) {
     let mut warned = false;
@@ -1331,10 +1314,13 @@ async fn carp_watch(sys: Arc<dyn Sys>, held: CarpHeld, states: CarpStates) {
         } else {
             task::blocking(&sys, move |sys| {
                 now.into_iter()
-                    .filter_map(|(addr, iface, vhid)| match sys.carp_state(&iface, vhid) {
-                        Ok(Some(state)) => Some(Ok((addr, state.as_str().to_owned()))),
-                        Ok(None) => None,
-                        Err(e) => Some(Err(e)),
+                    .map(|(addr, iface, role)| match role {
+                        legion_net::lb::LbRole::Primary => match sys.vip_has(&iface, addr) {
+                            Ok(true) => Ok((addr, "master".to_owned())),
+                            Ok(false) => Ok((addr, "init".to_owned())),
+                            Err(e) => Err(e),
+                        },
+                        legion_net::lb::LbRole::Backup => Ok((addr, "backup".to_owned())),
                     })
                     .collect::<legion_sys::Result<Vec<_>>>()
             })
@@ -1347,7 +1333,7 @@ async fn carp_watch(sys: Arc<dyn Sys>, held: CarpHeld, states: CarpStates) {
             }
             Err(e) => {
                 if !warned {
-                    tracing::warn!("reading CARP states: {e}");
+                    tracing::warn!("reading load balancer VIP states: {e}");
                     warned = true;
                 }
             }

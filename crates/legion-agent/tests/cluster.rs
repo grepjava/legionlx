@@ -204,7 +204,6 @@ impl Cluster {
         sys.set_default_interface("re0");
         // What legion doctor requires of a host: else the node takes no
         // new tasks.
-        sys.set_main_rules(&format!("{}\n", legion_net::lb::HOOKS.join("\n")));
         sys.zfs_create("tank/legion", &[]).unwrap();
         let rt = Arc::new(FakeRuntime::new(sys.clone()));
         rt.add_image("web:1");
@@ -405,12 +404,15 @@ impl Cluster {
             .collect()
     }
 
-    /// What node `i`'s pf balances the service over.
+    /// What node `i`'s nftables balances the service over.
     fn table(&self, i: usize, uid: &str) -> BTreeSet<Ipv4Addr> {
-        self.nodes[i]
+        let Some(table) = self.nodes[i]
             .sys
-            .pf_table_show(legion_net::lb::ANCHOR, &format!("s{uid}"))
-            .unwrap_or_default()
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+        else {
+            return BTreeSet::new();
+        };
+        legion_net::lb::backends_in_table(&table, uid)
             .into_iter()
             .filter_map(v4)
             .collect()
@@ -641,26 +643,40 @@ async fn tasks_survive_losing_a_node() {
             c.table(i, &uid) == all
         })
         .await;
-        let rules = c.nodes[i].sys.anchor(legion_net::lb::ANCHOR).unwrap();
-        assert!(rules.contains("to (re0) port 30080"), "{rules}");
+        let rules = c.nodes[i]
+            .sys
+            .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+            .unwrap();
+        assert!(
+            rules.contains("iifname \"re0\" meta nfproto ipv4 fib daddr type local tcp dport 30080"),
+            "{rules}"
+        );
         // Its pod takes traffic from its namespace's tasks, all three.
         eventually("the node guards its pod", async || {
-            let Some(rules) = c.nodes[i].sys.anchor(legion_net::policy::ANCHOR) else {
+            let Some(rules) = c.nodes[i]
+                .sys
+                .nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE)
+            else {
                 return false;
             };
-            let Some(table) = rules
-                .split(['<', '>'])
-                .nth(1)
-                .filter(|_| rules.contains("block drop out quick on lp"))
+            let Some(set_name) = rules
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("ip saddr @"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .filter(|_| rules.contains("chain ingress_v4"))
             else {
                 return false;
             };
             let addrs: BTreeSet<Ipv4Addr> = c.nodes[i]
                 .sys
-                .pf_table_show(legion_net::policy::ANCHOR, table)
+                .nft_set(
+                    legion_net::policy::FAMILY,
+                    legion_net::policy::TABLE,
+                    set_name,
+                )
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(v4)
+                .filter_map(|s| s.parse().ok())
                 .collect();
             addrs == all
         })
@@ -833,7 +849,7 @@ async fn a_pod_runs_nothing_before_it_is_guarded() {
     // pf takes no policy: the pod is attached, but nothing in it runs.
     c.nodes[0]
         .sys
-        .break_anchor(legion_net::policy::ANCHOR, true);
+        .fail_nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE);
     c.apply(&WEB.replace("replicas: 3", "replicas: 1")).await;
     let task = || async {
         c.list(Kind::Task)
@@ -854,7 +870,7 @@ async fn a_pod_runs_nothing_before_it_is_guarded() {
     // Once pf takes it, the pod starts guarded at its address.
     c.nodes[0]
         .sys
-        .break_anchor(legion_net::policy::ANCHOR, false);
+        .fix_nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE);
     eventually("the task running", async || {
         task().await.is_some_and(|t| t.status["state"] == "running")
     })
@@ -862,11 +878,8 @@ async fn a_pod_runs_nothing_before_it_is_guarded() {
     let rules = c.nodes[0].rt.policy_at_start(&name).unwrap();
     let lp = legion_net::host_interface(&t.metadata.uid);
     for rule in [
-        format!("block drop out quick on {lp} inet all"),
-        format!(
-            "block drop in quick on {lp} inet from ! {}",
-            t.status["ip"].as_str().unwrap()
-        ),
+        format!("iifname \"{lp}\" ip saddr != {} drop", t.status["ip"].as_str().unwrap()),
+        format!("ip daddr vmap {{ {} : jump in4_0 }}", t.status["ip"].as_str().unwrap()),
     ] {
         assert!(rules.contains(&rule), "{rule} not in:\n{rules}");
     }
@@ -2408,7 +2421,6 @@ async fn endpoint_propagation_by_nodes() {
             .unwrap()
             .metadata
             .uid;
-        let table = format!("s{uid}");
         let first = running(&c).await;
         let started = std::time::Instant::now();
         c.apply(&WEB.replace("replicas: 3", "replicas: 2")).await;
@@ -2422,8 +2434,8 @@ async fn endpoint_propagation_by_nodes() {
         loop {
             let everywhere = c.nodes.iter().all(|node| {
                 node.sys
-                    .pf_table_show(legion_net::lb::ANCHOR, &table)
-                    .is_ok_and(|t| t.contains(&ip))
+                    .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
+                    .is_some_and(|t| legion_net::lb::backends_in_table(&t, &uid).contains(&ip))
             });
             if everywhere {
                 break;

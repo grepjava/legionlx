@@ -1,12 +1,13 @@
-//! FreeBSD system operations the agent needs (DESIGN.md §3.6): jails,
-//! interfaces and routes, WireGuard, rctl, pf anchors and tables, ZFS
-//! datasets and tmpfs mounts.
+//! Linux system operations the agent needs: network namespaces, veth pairs,
+//! bridges, routes, WireGuard, floating VIPs, cgroups v2, nftables, conntrack,
+//! OpenZFS datasets/zvols, mounts, and open-iscsi.
 //!
-//! [`Sys`] is the interface. [`Shell`] implements it by running `jls`,
-//! `jail`, `ifconfig`, `route`, `wg`, `rctl`, `pfctl`, `zfs` and `mount`, with the forms
-//! checked on FreeBSD 15.1; native ioctl versions can replace single methods
-//! later. [`FakeSys`] keeps the same state in memory for tests of the layers
-//! above.
+//! [`Sys`] is the interface. [`Shell`] implements it by running `ip`, `wg`,
+//! `nft`, `conntrack`, `modprobe`, `modinfo`, `sysctl`, `zfs`, `mount`,
+//! `umount`, `blkid`, `fsck`, and `iscsiadm`, and reading/writing Linux kernel
+//! interfaces (`cgroupfs`, `/proc/self/mounts`, `/proc/net/dev`,
+//! `/proc/spl/kstat/zfs`). [`FakeSys`] keeps the same state in memory for tests
+//! of the layers above.
 //!
 //! Methods block; async callers run them on the blocking pool.
 
@@ -47,88 +48,72 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum KldState {
     /// In the kernel, loaded or compiled in.
     Loaded,
-    /// Not in the kernel, with a file to load it from.
+    /// Not in the kernel, with a module file available to `modprobe`.
     Available,
     Missing,
 }
 
-/// The system operations, grouped by tool. Interface methods take an
-/// optional jail: `None` is the agent's own (host) network stack, `Some`
-/// a VNET jail's, reached with `ifconfig -j` / `route -j`.
+/// The system operations, grouped by subsystem. Interface and route methods
+/// take an optional network namespace: `None` is the host network stack,
+/// `Some(ns)` a named Linux network namespace (`/run/netns/<ns>`), reached
+/// with `ip -n <ns>`.
 pub trait Sys: Send + Sync {
-    /// Loads a kernel module unless it is loaded already (`kldload -n`).
+    /// Loads a kernel module unless it is loaded already (`modprobe`).
     fn kld_load(&self, module: &str) -> Result<()>;
-    /// Whether a module is in the kernel, as a file or compiled in, or could
-    /// be loaded from `kern.module_path`. Loads nothing.
+    /// Whether a module is in the kernel (loaded or built-in) or available via
+    /// `modprobe`. Loads nothing.
     fn kld_state(&self, module: &str) -> Result<KldState>;
 
-    // Jails.
+    // Network namespaces and interfaces (iproute2).
 
-    /// Every jail visible to the caller, children included.
-    fn jails(&self) -> Result<Vec<Jail>>;
-    /// Sets parameters on an existing jail (`jail -m`).
-    fn jail_set(&self, jail: &str, params: &[(&str, &str)]) -> Result<()>;
-    /// Creates a jail with these parameters (`name` among them; a child's
-    /// is `<parent>.<child>`); an empty value sets a flag (`persist`,
-    /// `vnet`). Returns its jid.
-    fn jail_create(&self, params: &[(&str, &str)]) -> Result<u32>;
-    /// Confines jail `jid` (and what is started in it after) to the CPUs
-    /// `cpus`, a list as cpuset(1)'s `-l` takes it (`0-3,6`).
-    fn jail_cpuset(&self, jid: u32, cpus: &str) -> Result<()>;
-    /// Adds IPv6 source and destination address selection policies
-    /// (`prefix`, precedence, label) to `jail`'s VNET, which starts with
-    /// none (`ip6addrctl -j <jail> add`).
-    fn addr_policy_add(&self, jail: &str, policies: &[(Ipv6Net, u32, u32)]) -> Result<()>;
-    /// Removes a jail and its children, killing their processes.
-    /// [`Error::NotFound`] if there is no such jail.
-    fn jail_remove(&self, jail: &str) -> Result<()>;
-    /// Reads a jail's parameters (`jls -j <jail> -n`); booleans read
-    /// `true` or `false`. [`Error::NotFound`] if the jail is gone.
-    fn jail_get(&self, jail: &str, params: &[&str]) -> Result<BTreeMap<String, String>>;
+    /// Creates a named Linux network namespace (`/run/netns/<name>`).
+    /// Idempotent if it already exists.
+    fn netns_create(&self, name: &str) -> Result<()>;
+    /// Deletes a named Linux network namespace. Missing is [`Error::NotFound`].
+    fn netns_delete(&self, name: &str) -> Result<()>;
+    /// Lists named Linux network namespaces.
+    fn netns_list(&self) -> Result<Vec<String>>;
+    /// Creates a Linux `veth` pair (`host` and `peer`) in the host network
+    /// namespace.
+    fn veth_create(&self, host: &str, peer: &str) -> Result<()>;
 
-    // Interfaces and routes.
-
-    fn interfaces(&self, jail: Option<&str>) -> Result<Vec<String>>;
+    fn interfaces(&self, netns: Option<&str>) -> Result<Vec<String>>;
     /// Creates a bridge named `name` in the host stack.
     fn bridge_create(&self, name: &str) -> Result<()>;
-    /// Creates an epair in the host stack.
-    fn epair_create(&self) -> Result<Epair>;
     fn interface_destroy(&self, name: &str) -> Result<()>;
     /// Renames a host interface (at most 15 characters).
     fn interface_rename(&self, name: &str, new_name: &str) -> Result<()>;
+    /// Renames an interface in the host stack (`None`) or inside `netns` (`Some(ns)`).
+    fn interface_rename_in(&self, netns: Option<&str>, name: &str, new_name: &str) -> Result<()>;
     fn bridge_add_member(&self, bridge: &str, member: &str) -> Result<()>;
-    /// A host interface's Ethernet address (`ifconfig`'s `ether`).
+    /// A host interface's Ethernet address (`link/ether`).
     fn interface_ether(&self, name: &str) -> Result<String>;
     /// Gives a host interface another Ethernet address.
     fn interface_set_ether(&self, name: &str, ether: &str) -> Result<()>;
-    /// Moves a host interface into a VNET jail. It returns to the host when
-    /// the jail is removed.
-    fn interface_move(&self, name: &str, jail: &str) -> Result<()>;
-    fn interface_configure(&self, jail: Option<&str>, name: &str, config: &IfConfig) -> Result<()>;
+    /// Moves a host interface into a named network namespace.
+    fn interface_move(&self, name: &str, netns: &str) -> Result<()>;
+    fn interface_configure(&self, netns: Option<&str>, name: &str, config: &IfConfig)
+    -> Result<()>;
     /// Routes `dest` through `gateway`, which is of the same family.
-    fn route_add(&self, jail: Option<&str>, dest: Destination, gateway: IpAddr) -> Result<()>;
-    fn route_delete(&self, jail: Option<&str>, dest: Destination) -> Result<()>;
+    fn route_add(&self, netns: Option<&str>, dest: Destination, gateway: IpAddr) -> Result<()>;
+    fn route_delete(&self, netns: Option<&str>, dest: Destination) -> Result<()>;
     /// Routes `dest` out of `interface` with no gateway, replacing any
     /// route to `dest` already there.
     fn route_to_interface(
         &self,
-        jail: Option<&str>,
+        netns: Option<&str>,
         dest: Destination,
         interface: &str,
     ) -> Result<()>;
 
-    // CARP (host only).
+    // Floating VIPs (host only).
 
-    /// Puts `carp.addr` on `interface` as CARP virtual host `carp.vhid`
-    /// (loading `carp`; moving the address off another virtual host it is
-    /// on), or, when it is there, sets its skew and password; `state`
-    /// forces the virtual host master or backup.
-    fn carp_set(&self, interface: &str, carp: &Carp, state: Option<CarpState>) -> Result<()>;
-    /// The state of virtual host `vhid` on `interface`; `None` if absent.
-    fn carp_state(&self, interface: &str, vhid: u8) -> Result<Option<CarpState>>;
-    /// Removes the address, and with it the virtual host; one not there
-    /// is fine.
-    fn carp_remove(&self, interface: &str, addr: Ipv4Addr) -> Result<()>;
+    /// Assigns a floating `/32` VIP on `interface` and announces it via gratuitous ARP.
+    fn vip_add(&self, interface: &str, addr: Ipv4Addr) -> Result<()>;
+    /// Removes a floating `/32` VIP from `interface`; missing is fine.
+    fn vip_remove(&self, interface: &str, addr: Ipv4Addr) -> Result<()>;
+    /// Whether `addr` is currently assigned on `interface`.
+    fn vip_has(&self, interface: &str, addr: Ipv4Addr) -> Result<bool>;
 
     // WireGuard (host only). Keys are base64, as `wg` prints them.
 
@@ -148,56 +133,62 @@ pub trait Sys: Send + Sync {
     /// Removes a peer; one not there is fine.
     fn wg_remove_peer(&self, name: &str, public_key: &str) -> Result<()>;
 
-    // rctl (host only).
+    // Processes, host metrics, and sysctls.
 
-    /// Adds the rule; one for the same jail and resource has its amount
-    /// replaced.
-    fn rctl_add(&self, rule: &RctlRule) -> Result<()>;
-    /// Removes every rule for `jail`; none is not an error.
-    fn rctl_remove_jail(&self, jail: &str) -> Result<()>;
-    /// Current usage by resource (`memoryuse`, `pcpu`, `maxproc`, ...).
-    fn rctl_usage(&self, jail: &str) -> Result<BTreeMap<String, u64>>;
     /// Kills a process (`SIGKILL`); one already gone is fine.
     fn kill(&self, pid: u32) -> Result<()>;
-
     /// The interface of the default route, if there is one.
     fn default_interface(&self) -> Result<Option<String>>;
     /// Bytes received and sent on the host's external and mesh interfaces.
     fn net_bytes(&self) -> Result<(u64, u64)> {
         Ok((0, 0))
     }
-    /// What the datasets of ZFS pool `pool` have read and written since
-    /// boot, summed over them (`sysctl kstat.zfs.<pool>.dataset`).
+    /// What ZFS pool `pool` has read and written since boot
+    /// (`/proc/spl/kstat/zfs/<pool>/io`).
     fn zfs_pool_io(&self, pool: &str) -> Result<PoolIo> {
         let _ = pool;
         Ok(PoolIo::default())
     }
-    /// Sets a kernel variable (`sysctl name=value`).
+    /// Sets a kernel variable (`sysctl -w name=value`).
     fn sysctl_set(&self, name: &str, value: &str) -> Result<()>;
     /// A kernel variable's value (`sysctl -n name`).
     fn sysctl_get(&self, name: &str) -> Result<String>;
 
-    // pf.
+    // cgroups v2.
 
-    /// The main ruleset's translation and filter rules, as `pfctl -sn` and
-    /// `-sr` print them: enough to check that Legion's anchors are called.
-    fn pf_main_rules(&self) -> Result<String>;
-    /// Every pf state.
-    fn pf_states(&self) -> Result<Vec<PfState>>;
-    /// The connections pf keeps state for (`pfctl -ss`), TCP and UDP.
-    fn pf_connections(&self) -> Result<Vec<PfConn>>;
-    /// Kills one state by its [`PfState::id`]; one already gone is fine.
-    fn pf_kill_state(&self, id: &str) -> Result<()>;
-    /// Replaces the rules of `anchor` (e.g. `legion/svc`).
-    fn pf_load_anchor(&self, anchor: &str, rules: &str) -> Result<()>;
-    /// Removes the rules and tables of `anchor`.
-    fn pf_flush_anchor(&self, anchor: &str) -> Result<()>;
-    /// Sets a table's contents (of either family, or both), creating it if
-    /// needed. Existing states are untouched, so connections to removed
-    /// addresses drain.
-    fn pf_table_replace(&self, anchor: &str, table: &str, addrs: &[IpAddr]) -> Result<()>;
-    /// A table's contents; empty if it does not exist.
-    fn pf_table_show(&self, anchor: &str, table: &str) -> Result<Vec<IpAddr>>;
+    /// Unified cgroups v2 controllers enabled at the cgroup root; empty if
+    /// cgroups v2 is not mounted.
+    fn cgroup_controllers(&self) -> Result<Vec<String>>;
+    /// Reads current memory, CPU, PID, and OOM counters for a cgroup v2 path.
+    fn cgroup_usage(&self, cgroup: &str) -> Result<CgroupUsage>;
+    /// Applies limits (`memory.max`, `cpu.max`, `pids.max`, `cpuset.cpus`) to
+    /// a cgroup v2 directory, creating it if needed.
+    fn cgroup_set_limits(&self, cgroup: &str, limits: &CgroupLimits) -> Result<()>;
+    /// Removes an empty cgroup v2 directory; missing is fine.
+    fn cgroup_remove(&self, cgroup: &str) -> Result<()>;
+
+    // nftables and conntrack.
+
+    /// Atomically applies an nftables script (`nft -f -`).
+    fn nft_apply(&self, script: &str) -> Result<()>;
+    /// Lists an nftables table (`nft list table <family> <table>`); returns an
+    /// empty string if the table does not exist.
+    fn nft_list_table(&self, family: &str, table: &str) -> Result<String>;
+    /// Deletes an nftables table (`nft delete table <family> <table>`);
+    /// missing is fine.
+    fn nft_delete_table(&self, family: &str, table: &str) -> Result<()>;
+    /// Atomically replaces the contents of an nftables set.
+    fn nft_replace_set(
+        &self,
+        family: &str,
+        table: &str,
+        set: &str,
+        elements: &[String],
+    ) -> Result<()>;
+    /// Lists active TCP/UDP conntrack flows (Linux netfilter conntrack).
+    fn conntrack_list(&self) -> Result<Vec<Conn>>;
+    /// Deletes conntrack flows involving `ip` (original source/dest or reply source).
+    fn conntrack_delete_ip(&self, ip: IpAddr) -> Result<()>;
 
     // ZFS.
 
@@ -340,43 +331,35 @@ pub trait Sys: Send + Sync {
     /// Mounts a dataset at its mountpoint unless it is mounted.
     fn zfs_mount(&self, dataset: &str) -> Result<()>;
 
-    // Mounts.
+    // Mounts and filesystems.
 
     /// Mounts a memory-backed file system on the existing directory `path`,
     /// of at most `size` bytes (by default, as much as memory and swap
     /// allow), with `mode` as its root's permissions.
     fn mount_tmpfs(&self, path: &str, size: Option<u64>, mode: u32) -> Result<()>;
-    /// Mounts `source` (a directory or a file) at `target` with nullfs.
-    fn mount_nullfs(&self, source: &str, target: &str, read_only: bool) -> Result<()>;
-    /// Mounts a devfs at `target` showing what devfs ruleset `ruleset`
-    /// allows.
-    fn mount_devfs(&self, target: &str, ruleset: u32) -> Result<()>;
-    /// Makes `name` in the devfs mounted at `dev` a symbolic link to
-    /// `target`, shown whatever the mount's ruleset hides. (devfs makes
-    /// directories but nothing mounts on them, and links are how it shows
-    /// other file systems.)
-    fn devfs_link(&self, dev: &str, name: &str, target: &str) -> Result<()>;
-    /// Mounts a file system that needs no source (`linprocfs`, `linsysfs`,
-    /// `fdescfs`) at `target`, with `options` if not empty.
-    fn mount_pseudo(&self, fstype: &str, target: &str, options: &str) -> Result<()>;
-    /// Mounts `source` (`server:/path` for `nfs`, a device for `ufs`) at
-    /// the existing directory `target`, with `options` (comma-separated)
+    /// Bind-mounts `source` (file or directory) at `target`.
+    fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()>;
+    /// Mounts `source` (`server:/path` for `nfs`, a block device for `ext4`/`xfs`)
+    /// at the existing directory `target`, with `options` (comma-separated)
     /// if not empty.
     fn mount_fs(&self, fstype: &str, source: &str, target: &str, options: &str) -> Result<()>;
-    /// The file system on a device (`ufs`, `zfs`, `msdosfs`, ...), as
-    /// fstyp(8) knows it; `None` if it finds none.
+    /// The file system on a device (`ext4`, `xfs`, `zfs_member`, ...), as
+    /// `blkid` knows it; `None` if it finds none.
     fn fs_type(&self, device: &str) -> Result<Option<String>>;
-    /// Checks a UFS file system as boot does before mounting it (`fsck -p`):
-    /// a clean one at once, an unclean one (left by a crash) repaired where
-    /// that is safe; an error if it needs a person.
+    /// Checks a block device's file system before mounting (`fsck -p`):
+    /// a clean one at once, an unclean one repaired where safe; an error if
+    /// it needs manual intervention.
     fn fsck_preen(&self, device: &str) -> Result<()>;
+    /// Unmounts `path` (falling back to lazy unmount if busy).
+    fn unmount(&self, path: &str) -> Result<()>;
+    /// Mount points at or below `prefix`.
+    fn mounts(&self, prefix: &str) -> Result<Vec<String>>;
 
-    // iSCSI initiator (host only; iscsid(8) must run).
+    // iSCSI initiator (host only; open-iscsi `iscsid` must run).
 
     /// The node's iSCSI sessions.
     fn iscsi_sessions(&self) -> Result<Vec<IscsiSession>>;
-    /// Logs in to `target` at `portal` (`host[:port]`); the session
-    /// connects in the background.
+    /// Logs in to `target` at `portal` (`host[:port]`).
     fn iscsi_attach(&self, portal: &str, target: &str) -> Result<()>;
     /// Logs out of `target`, removing its devices; no session is fine.
     fn iscsi_detach(&self, target: &str) -> Result<()>;
@@ -387,84 +370,12 @@ pub trait Sys: Send + Sync {
     /// volume plugins are; its standard output if it succeeds.
     /// [`Error::NotFound`] if there is no such program.
     fn run_program(&self, program: &str, args: &[&str], input: &str) -> Result<String>;
-    /// Unmounts `path`, forcibly: callers unmount only what nothing uses.
-    fn unmount(&self, path: &str) -> Result<()>;
-    /// Mount points at or below `prefix`.
-    fn mounts(&self, prefix: &str) -> Result<Vec<String>>;
-
-    // Linux host primitives: network namespaces, veth pairs, cgroups v2,
-    // nftables, and bind mounts.
-
-    /// Creates a named Linux network namespace (`/run/netns/<name>`).
-    /// Idempotent if it already exists.
-    fn netns_create(&self, name: &str) -> Result<()>;
-    /// Deletes a named Linux network namespace. Missing is [`Error::NotFound`].
-    fn netns_delete(&self, name: &str) -> Result<()>;
-    /// Lists named Linux network namespaces.
-    fn netns_list(&self) -> Result<Vec<String>>;
-    /// Creates a Linux `veth` pair (`host` and `peer`) in the host network
-    /// namespace.
-    fn veth_create(&self, host: &str, peer: &str) -> Result<()>;
-
-    /// Unified cgroups v2 controllers enabled at the cgroup root; empty if
-    /// cgroups v2 is not mounted.
-    fn cgroup_controllers(&self) -> Result<Vec<String>>;
-    /// Reads current memory, CPU, PID, and OOM counters for a cgroup v2 path.
-    fn cgroup_usage(&self, cgroup: &str) -> Result<CgroupUsage>;
-    /// Applies limits (`memory.max`, `cpu.max`, `pids.max`, `cpuset.cpus`) to
-    /// a cgroup v2 directory, creating it if needed.
-    fn cgroup_set_limits(&self, cgroup: &str, limits: &CgroupLimits) -> Result<()>;
-    /// Removes an empty cgroup v2 directory; missing is fine.
-    fn cgroup_remove(&self, cgroup: &str) -> Result<()>;
-
-    /// Atomically applies an nftables script (`nft -f -`).
-    fn nft_apply(&self, script: &str) -> Result<()>;
-    /// Lists an nftables table (`nft list table <family> <table>`); returns an
-    /// empty string if the table does not exist.
-    fn nft_list_table(&self, family: &str, table: &str) -> Result<String>;
-    /// Deletes an nftables table (`nft delete table <family> <table>`);
-    /// missing is fine.
-    fn nft_delete_table(&self, family: &str, table: &str) -> Result<()>;
-    /// Atomically replaces the contents of an nftables set.
-    fn nft_replace_set(
-        &self,
-        family: &str,
-        table: &str,
-        set: &str,
-        elements: &[String],
-    ) -> Result<()>;
-
-    /// Bind-mounts `source` (file or directory) at `target`.
-    fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()>;
 }
 
+/// A tracked TCP/UDP connection (from Linux conntrack): who opened it, who
+/// answered, and any NAT/DNAT translations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Jail {
-    pub jid: u32,
-    /// Full name; a child jail's is `<parent>.<child>`.
-    pub name: String,
-    /// `new` for a jail with its own network stack, `inherit` otherwise.
-    pub vnet: String,
-    pub children_max: u32,
-    pub children_cur: u32,
-    /// Parent's jid; 0 at the top level.
-    pub parent: u32,
-}
-
-/// A pf state, as far as Legion cares: which addresses it involves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PfState {
-    /// `<id>/<creatorid>`, for [`Sys::pf_kill_state`].
-    pub id: String,
-    /// Every address on the state's line: both ends and the translated
-    /// one (the VIP of a load-balanced connection, for example).
-    pub addrs: Vec<IpAddr>,
-}
-
-/// A connection pf keeps state for, as `pfctl -ss` shows it: who opened
-/// it, who answered, and where it was sent when a redirect sent it on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PfConn {
+pub struct Conn {
     /// `tcp` or `udp`.
     pub proto: String,
     /// The end that opened it, as it sent it: before any NAT.
@@ -477,8 +388,7 @@ pub struct PfConn {
     /// Where the client sent it, when a redirect sent it to `server`
     /// instead: a service's address, or a published port.
     pub addressed: Option<SocketAddr>,
-    /// pf's word for it, both ends': `ESTABLISHED:ESTABLISHED`,
-    /// `FIN_WAIT_2:FIN_WAIT_2`, `MULTIPLE:SINGLE`.
+    /// Connection state (e.g. `ESTABLISHED`, `TIME_WAIT`).
     pub state: String,
 }
 
@@ -491,7 +401,7 @@ pub struct IscsiSession {
     pub state: String,
     /// Why it is not connected, if it says.
     pub failure: String,
-    /// Its LUNs' devices (`da0`), by LUN.
+    /// Its LUNs' block devices (`sdb`, `sdc`, ...), by LUN.
     pub luns: BTreeMap<u32, String>,
 }
 
@@ -500,8 +410,7 @@ impl IscsiSession {
         self.state == "Connected"
     }
 
-    /// The device of a LUN, once it has one: while CAM probes it, iscsictl
-    /// shows a placeholder (`probe0`) that is no device.
+    /// The device name of a LUN, once SCSI probing has attached a disk.
     pub fn device(&self, lun: u32) -> Option<&str> {
         self.luns
             .get(&lun)
@@ -522,47 +431,11 @@ pub struct WgPeer {
     pub keepalive: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Epair {
-    /// Stays on the host, joins the bridge.
-    pub a: String,
-    /// Goes into the pod's jail.
-    pub b: String,
-}
-
-/// A CARP virtual host: an address that one of the hosts sharing `vhid`
-/// and `password` on a link holds at a time, the one advertising with the
-/// lowest `advskew` when they disagree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Carp {
-    pub vhid: u8,
-    pub addr: Ipv4Addr,
-    pub password: String,
-    pub advskew: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CarpState {
-    Init,
-    Backup,
-    Master,
-}
-
-impl CarpState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CarpState::Init => "init",
-            CarpState::Backup => "backup",
-            CarpState::Master => "master",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IfConfig {
     pub addr: Option<Ipv4Net>,
     /// Added beside the interface's other IPv6 addresses (its link-local
-    /// one), usable at once: duplicate address detection is turned off.
+    /// one), usable at once (`nodad`).
     pub addr6: Option<Ipv6Net>,
     pub mtu: Option<u32>,
     pub up: bool,
@@ -716,68 +589,6 @@ impl FromStr for IpNet {
     }
 }
 
-/// An rctl rule on a jail, with the resource's action: the limits Legion
-/// sets are hard ones (DESIGN.md §6.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RctlRule {
-    pub jail: String,
-    pub resource: Resource,
-    pub amount: u64,
-}
-
-impl fmt::Display for RctlRule {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "jail:{}:{}:{}={}",
-            self.jail,
-            self.resource.as_str(),
-            self.resource.action(),
-            self.amount
-        )?;
-        if self.resource == Resource::MemoryUse {
-            f.write_str("/process")?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Resource {
-    /// Bytes of resident memory, for each process of the jail on its own:
-    /// one going past it is killed (rctl reads resident memory about once
-    /// a second, as the agent does). rctl sums the jail's processes
-    /// counting shared pages once for each, so the jail's total is the
-    /// cgroup's to keep; no process can use more
-    /// than its jail, so this never kills one the total would spare.
-    /// (`deny` would page the process out instead, which rctl(8) warns
-    /// can thrash.)
-    MemoryUse,
-    /// Percent of one CPU; enforced by pausing the process.
-    Pcpu,
-    MaxProc,
-    OpenFiles,
-}
-
-impl Resource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Resource::MemoryUse => "memoryuse",
-            Resource::Pcpu => "pcpu",
-            Resource::MaxProc => "maxproc",
-            Resource::OpenFiles => "openfiles",
-        }
-    }
-
-    /// The rctl action enforcing the limit.
-    pub fn action(self) -> &'static str {
-        match self {
-            Resource::MemoryUse => "sigkill",
-            _ => "deny",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dataset {
     pub name: String,
@@ -799,9 +610,7 @@ pub struct DatasetSpace {
     pub avail: u64,
 }
 
-/// A ZFS pool's I/O since boot, the sum of its datasets' kstat counters.
-/// They count what the datasets were asked for, so reads served from the
-/// ARC count too.
+/// A ZFS pool's I/O since boot, from `/proc/spl/kstat/zfs/<pool>/io`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolIo {
     /// Bytes read (`nread`).
@@ -851,18 +660,5 @@ mod tests {
             .collect();
         assert!(matches!(both[..], [IpNet::V4(_), IpNet::V6(_)]));
         assert_eq!(both[1].to_string(), "fd00:10:200:2::/64");
-    }
-
-    #[test]
-    fn rctl_rule_text() {
-        let r = RctlRule {
-            jail: "abc.def".into(),
-            resource: Resource::MemoryUse,
-            amount: 512 << 20,
-        };
-        assert_eq!(
-            r.to_string(),
-            "jail:abc.def:memoryuse:sigkill=536870912/process"
-        );
     }
 }
