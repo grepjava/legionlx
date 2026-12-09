@@ -350,7 +350,10 @@ pub fn build_spec(rec: &Record, opts: &BundleOpts) -> Result<Value, String> {
     if !opts.no_cgroup
         && let Some(cg) = &rec.cgroup
     {
-        linux.insert("cgroupsPath".to_owned(), json!(cg));
+        // Leading `/` ensures crun creates `/sys/fs/cgroup/<cg>` directly rather
+        // than relative to the daemon's systemd slice, matching `legion_sys::cgroup`.
+        let abs = format!("/{}", cg.trim_start_matches('/'));
+        linux.insert("cgroupsPath".to_owned(), json!(abs));
     }
     if !resources.is_empty() {
         linux.insert("resources".to_owned(), Value::Object(resources));
@@ -488,7 +491,7 @@ mod tests {
                 .any(|ns| { ns["type"] == "network" && ns["path"] == "/run/netns/pod1" })
         );
 
-        assert_eq!(spec["linux"]["cgroupsPath"], "legion/pod1/abc123");
+        assert_eq!(spec["linux"]["cgroupsPath"], "/legion/pod1/abc123");
         assert_eq!(spec["linux"]["resources"]["memory"]["limit"], 256u64 << 20);
         assert_eq!(spec["linux"]["resources"]["cpu"]["quota"], 50_000);
         assert_eq!(spec["linux"]["resources"]["cpu"]["period"], 100_000);

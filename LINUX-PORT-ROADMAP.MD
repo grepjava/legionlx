@@ -1,6 +1,11 @@
 # Linux port roadmap
 
-**Status: active in `legionlx`** (forked from `grepjava/legion` at `2c08345a`).
+**Status: core Linux port implemented in `legionlx`** (forked from `grepjava/legion` at `2c08345a`).
+
+> **Current progress**:
+> - **Completed**: Phase 0 (bhyve & Linuxulator removal), Phase 1 (`legion-sys` Linux host layer, `legion-crun` OCI runtime + supervisor shim + cgroups v2, Linux `legion doctor`), Phase 2/3 networking (`legion0` bridge, `veth`, `nftables` `table inet legion`, WireGuard via `ip`/`wg`, `conntrack`, leader-announced `/32` VIPs), storage/exports (OpenZFS Linux `sharenfs`, `ext4`/`xfs`/`btrfs` iSCSI, LIO `saveconfig.json` + `targetctl restore`), `legion-build` / `legion-local` Linux defaults & reproducible tar layers, and `packaging/linux/` (`systemd`, `sysctl.d`, `modules-load.d`).
+> - **Verified on Linux host**: Full workspace unit & integration suite passes across all 14 crates; real Linux kernel tests (`legion-sys` netns/veth/nft/VIP, `legion-net` bridge/LB/policy, `legion-crun` live `crun 1.31` container lifecycle + `exec` + logs + `stop`, live `legion daemon --no-agent` + `legion init`/`apply`/`top`, and `legion doctor`) pass.
+> - **Remaining**: Multi-node Linux lab qualification (3-node WireGuard + OpenZFS failover + `runc` parity), `.deb`/`.rpm` package builds, and rebuilding `crates/legion-console/dist/` for Linux-only UI labels (requires Node/npm).
 This repository is a **Linux-only** port of **Legion**: FreeBSD-specific layers
 (jails, `pf`, `rctl`, `CARP`, `bhyve`, and the FreeBSD Linuxulator) are
 **replaced in-place** with Linux equivalents rather than maintained alongside

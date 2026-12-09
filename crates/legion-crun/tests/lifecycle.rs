@@ -328,3 +328,194 @@ async fn startup_failure_reports_error_and_records_exit_127() {
         .unwrap_err();
     assert!(err.is_not_found(), "err={err}");
 }
+
+/// Builds a minimal runnable Linux rootfs by copying `/bin/sh` and its dynamic
+/// libraries (from `ldd`) plus `/etc/passwd` and `/etc/group`.
+fn build_minimal_sh_rootfs(root: &Path) {
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::create_dir_all(root.join("tmp")).unwrap();
+    std::fs::create_dir_all(root.join("proc")).unwrap();
+    std::fs::create_dir_all(root.join("dev")).unwrap();
+    std::fs::create_dir_all(root.join("sys")).unwrap();
+    std::fs::write(
+        root.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/sh\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("etc/group"), "root:x:0:\nnobody:x:65534:\n").unwrap();
+
+    let copy_bin = |src: &str, dst_rel: &str| {
+        let dst = root.join(dst_rel.trim_start_matches('/'));
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        if !dst.exists() {
+            std::fs::copy(src, &dst).unwrap();
+        }
+        let out = std::process::Command::new("ldd").arg(src).output().unwrap();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            for tok in line.split_whitespace() {
+                if tok.starts_with('/') && Path::new(tok).exists() {
+                    let lib_dst = root.join(tok.trim_start_matches('/'));
+                    if let Some(parent) = lib_dst.parent() {
+                        std::fs::create_dir_all(parent).unwrap();
+                    }
+                    if !lib_dst.exists() {
+                        std::fs::copy(tok, &lib_dst).unwrap();
+                    }
+                }
+            }
+        }
+    };
+    copy_bin("/bin/sh", "/bin/sh");
+    if Path::new("/bin/sleep").exists() {
+        copy_bin("/bin/sleep", "/bin/sleep");
+    }
+    if Path::new("/bin/cat").exists() {
+        copy_bin("/bin/cat", "/bin/cat");
+    }
+}
+
+/// Runs a real container through `CrunRuntime`, `legion-crun-shim`, and the
+/// host's `/usr/bin/crun` (inside an unprivileged user+mount+net namespace):
+/// verifies pod netns join, stdout/stderr log capture, `exec_input`, `stop`,
+/// `wait`, and `remove`.
+///
+/// Run unprivileged on Linux via:
+/// ```sh
+/// unshare -U -r -m -n sh -c 'mount -t tmpfs tmpfs /run && \
+///   cargo test -p legion-crun --test lifecycle real_crun -- --ignored --nocapture'
+/// ```
+#[tokio::test]
+#[ignore = "needs real Linux crun and netns/mount privileges (or unshare -U -r -m -n)"]
+async fn real_crun_pod_member_lifecycle_exec_logs_and_stop() {
+    let t = tempfile::tempdir().unwrap();
+    let sys = Arc::new(legion_sys::Shell::new());
+    let images = Store::open_directory(
+        sys.clone(),
+        &t.path().join("images"),
+        legion_image::Client::new().unwrap(),
+    )
+    .unwrap();
+    let shim_bin = PathBuf::from(env!("CARGO_BIN_EXE_legion-crun-shim"));
+    let crun_bin = PathBuf::from("crun");
+    let rt = CrunRuntime::new(
+        sys.clone(),
+        Arc::new(images),
+        Config {
+            state_dir: t.path().join("state"),
+            dataset: None,
+            shim: vec![shim_bin.into()],
+            oci_runtime: crun_bin.clone(),
+            prune_images: false,
+        },
+    )
+    .unwrap();
+
+    // 1. Create and start a real pod network namespace via `ip netns add`.
+    let pod_id = rt
+        .create(&ContainerSpec {
+            name: "live-pod".into(),
+            image: String::new(),
+            annotations: BTreeMap::from([(ANNOTATION_VNET.into(), "new".into())]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    rt.start(&pod_id).await.unwrap();
+    assert!(sys.netns_list().unwrap().contains(&pod_id));
+
+    // 2. Seed a real member container with a minimal /bin/sh rootfs (no cgroup
+    //    delegation required inside unprivileged userns).
+    let id = "live-m1";
+    let cdir = t.path().join("state").join(id);
+    let root = cdir.join("root");
+    build_minimal_sh_rootfs(&root);
+    let rec = state::Record {
+        id: id.into(),
+        name: "live-app".into(),
+        image: "minimal:test".into(),
+        created: state::now(),
+        labels: BTreeMap::from([("app".into(), "live".into())]),
+        annotations: BTreeMap::new(),
+        parent: Some(pod_id.clone()),
+        standalone: false,
+        netns: Some(pod_id.clone()),
+        cgroup: None,
+        root,
+        dataset: None,
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo live-stdout-ok; echo live-stderr-ok >&2; trap 'exit 0' TERM; while true; do sleep 1; done".into(),
+        ],
+        env: vec!["LEGION_LIVE=yes".into()],
+        user: String::new(),
+        work_dir: "/".into(),
+        hostname: "live-host".into(),
+        mounts: vec![],
+        params: vec![],
+        stop_signal: libc::SIGTERM,
+        stop_timeout: 5,
+        limits: state::Limits::default(),
+        oci_runtime: crun_bin,
+        crun_root: t.path().join("state/crun"),
+    };
+    state::write(&cdir, state::RECORD, &rec).unwrap();
+
+    // 3. Start real crun container via legion-crun-shim!
+    rt.start(id).await.unwrap();
+    let info = rt.inspect(id).await.unwrap();
+    assert!(info.state.running, "info={info:?}");
+    assert!(info.state.pid > 0);
+
+    // 4. Run real `crun exec` with stdin piping + env verification.
+    let out = rt
+        .exec_input(
+            id,
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo env=$LEGION_LIVE; cat".into(),
+            ],
+            b"ping-from-host\n",
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let exec_out = String::from_utf8_lossy(&out.stdout);
+    assert!(exec_out.contains("env=yes"), "exec_out={exec_out:?}");
+    assert!(exec_out.contains("ping-from-host"), "exec_out={exec_out:?}");
+
+    // 5. Stop cleanly, verify exit code and captured stdout/stderr logs.
+    rt.stop(id, Duration::from_secs(5)).await.unwrap();
+    let code = rt.wait(id).await.unwrap();
+    assert!(code == 0 || code == 143, "exit code={code}");
+
+    let chunks: Vec<_> = rt
+        .logs(id, false, None)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let out_log: String = chunks
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .filter(|c| c.stream == Output::Stdout)
+        .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+        .collect();
+    let err_log: String = chunks
+        .iter()
+        .filter_map(|r| r.as_ref().ok())
+        .filter(|c| c.stream == Output::Stderr)
+        .map(|c| String::from_utf8_lossy(&c.data).into_owned())
+        .collect();
+    assert!(out_log.contains("live-stdout-ok"), "out={out_log:?}");
+    assert!(err_log.contains("live-stderr-ok"), "err={err_log:?}");
+
+    // 6. Tear down member and pod netns.
+    rt.remove(id).await.unwrap();
+    rt.remove(&pod_id).await.unwrap();
+    assert!(!sys.netns_list().unwrap().contains(&pod_id));
+}
