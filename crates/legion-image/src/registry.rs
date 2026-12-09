@@ -1383,7 +1383,7 @@ const FREEBSD_CATALOG: &[CatalogEntry] = &[
     ),
     CatalogEntry {
         name: "alpine",
-        description: "Alpine Linux: a Linux image, run through the Linux ABI on nodes started with --linux",
+        description: "Alpine Linux: minimal Linux container image",
         tag: "3.20",
         os: "linux",
         official: true,
@@ -1779,9 +1779,6 @@ mod tests {
                 "{}",
                 c.name
             );
-            if c.os == "linux" {
-                assert!(c.description.contains("--linux"), "{}", c.name);
-            }
         }
     }
 }

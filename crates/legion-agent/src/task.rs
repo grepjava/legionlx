@@ -220,8 +220,6 @@ struct Worker<R, C> {
     halt: tokio::sync::watch::Receiver<bool>,
     probe_tx: mpsc::UnboundedSender<probe::Report>,
     probe_rx: mpsc::UnboundedReceiver<probe::Report>,
-    /// A VM pod's tap device, once its network is attached.
-    tap: Option<String>,
     /// Whether the task's spec says to pause it, as last told; the status
     /// says whether it is.
     paused: bool,
@@ -265,7 +263,6 @@ pub(crate) async fn run<R: Runtime, C: Control>(
         halt,
         probe_tx,
         probe_rx,
-        tap: None,
         paused,
         member: Default::default(),
         identity: None,
@@ -812,29 +809,8 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             }
             let mut spec = pod::container_spec(&self.ctx.node, &self.a, c, Role::App, &infra);
             self.fence(&mut spec);
-            if let Some(vm) = &c.vm {
-                let mut config = self.vm_config(vm, &sources, None)?;
-                if vm.cloud_init.is_some() || vm.boot == legion_api::service::VmBoot::Uefi {
-                    let seed = files::stage_vm_seed(
-                        &self.ctx.sys,
-                        &self.ctx.files_dir,
-                        &self.a,
-                        &config,
-                        vm.cloud_init.as_ref(),
-                        files.vm_user_data(),
-                    )
-                    .await
-                    .map_err(|e| Abort::Failed(format!("staging VM cloud-init seed: {e}")))?;
-                    config.seed_iso = Some(seed);
-                }
-                spec.annotations.insert(
-                    legion_runtime::ANNOTATION_VM.to_owned(),
-                    serde_json::to_string(&config).expect("serialises"),
-                );
-            } else {
-                spec.mounts.extend(volumes::mounts(c, &sources));
-                files.apply(&c.name, &mut spec);
-            }
+            spec.mounts.extend(volumes::mounts(c, &sources));
+            files.apply(&c.name, &mut spec);
             if is_member {
                 spec.mounts.extend(self.plugin_mount()?);
             }
@@ -920,20 +896,9 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             ip
         };
         let (uid, jail) = (self.a.uid.clone(), infra.to_owned());
-        if self.pod().vm().is_some() {
-            // A VM's network is a tap on the bridge; the guest takes the
-            // address itself.
-            let tap = blocking(&self.ctx.sys, move |sys| net.attach_tap(sys, &uid))
-                .await
-                .map_err(|e| Abort::Failed(format!("attaching the VM's network: {e}")))?;
-            if tap.is_some() {
-                self.tap = tap;
-            }
-        } else {
-            blocking(&self.ctx.sys, move |sys| net.attach(sys, &uid, &jail, ip))
-                .await
-                .map_err(|e| Abort::Failed(format!("attaching the pod network: {e}")))?;
-        }
+        blocking(&self.ctx.sys, move |sys| net.attach(sys, &uid, &jail, ip))
+            .await
+            .map_err(|e| Abort::Failed(format!("attaching the pod network: {e}")))?;
         self.status.ip = Some(ip.to_string());
         self.status.jid = match self.ctx.runtime.inspect(infra).await {
             Ok(i) if i.state.jid != 0 => Some(i.state.jid),
@@ -943,63 +908,6 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             .guarding
             .attach(&self.a.uid, crate::policing::LocalPod::of(&self.a, ip));
         Ok(())
-    }
-
-    /// A VM container's settings for the runtime: its CPUs and memory, its
-    /// tap, the pod's address, attached persistent ZFS block volumes, and any
-    /// staged cloud-init seed ISO.
-    fn vm_config(
-        &self,
-        vm: &legion_api::service::Vm,
-        sources: &volumes::Sources,
-        seed_iso: Option<String>,
-    ) -> Result<legion_runtime::VmConfig, Abort> {
-        let net = self.ctx.net.get().expect("network set at registration");
-        let ip: Ipv4Addr = self
-            .status
-            .ip
-            .as_deref()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| Abort::Failed("the VM's address is not known".into()))?;
-        let tap = self
-            .tap
-            .clone()
-            .ok_or_else(|| Abort::Failed("the VM's tap is not known".into()))?;
-        let six = net.addr6(ip);
-        let mut disks = Vec::with_capacity(vm.disks.len());
-        for d in &vm.disks {
-            let path = volumes::block_path(sources, &d.volume).ok_or_else(|| {
-                Abort::Failed(format!(
-                    "VM disk volume {} is not a prepared block volume",
-                    d.volume
-                ))
-            })?;
-            disks.push(legion_runtime::VmDiskConfig {
-                path: path.to_owned(),
-                driver: d.driver,
-                read_only: d.read_only,
-                serial: d.serial.clone(),
-            });
-        }
-        Ok(legion_runtime::VmConfig {
-            cpus: vm.cpus,
-            memory: vm.memory.0,
-            uefi: vm.boot == legion_api::service::VmBoot::Uefi,
-            tap,
-            ip: format!("{ip}/{}", net.subnet.prefix),
-            gateway: net.gateway().to_string(),
-            ip6: six.map(|a| a.addr.to_string()),
-            gateway6: six.map(|_| net.gateway6().to_string()),
-            mtu: net.mtu,
-            dns: net.gateway().to_string(),
-            hostname: self
-                .a
-                .spec
-                .hostname()
-                .unwrap_or_else(|| self.a.key.name.clone()),
-            disks,
-            seed_iso,
-        })
     }
 
     /// A container of a pod that must not run twice follows the node's

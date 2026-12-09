@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 pub use legion_jail::{
     ANNOTATION_CPUSET, ANNOTATION_JAIL, ANNOTATION_MLOCK, ANNOTATION_PARENT, ANNOTATION_SYSV,
-    ANNOTATION_VNET, DEVFS_RULESET, LINUX_MODULES,
+    ANNOTATION_VNET, DEVFS_RULESET,
 };
 pub use legion_runtime::{ContainerSpec, Mount};
 use legion_sys::{RctlRule, Resource, Sys};
@@ -66,43 +66,6 @@ pub struct RunSpec {
     pub limits: Limits,
     /// The CPUs it may run on, as `cpuset -l` takes them.
     pub cpuset: Option<String>,
-    /// Run as a bhyve VM instead of a jail process.
-    pub vm: Option<VmRunSpec>,
-}
-
-/// Options for running a local container as a bhyve VM.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VmRunSpec {
-    pub cpus: u16,
-    /// Guest RAM in bytes.
-    pub memory: u64,
-    /// Boot with UEFI (`edk2-bhyve`) + cloud-init seed instead of `bhyveload`.
-    pub uefi: bool,
-}
-
-/// Builds the `VmConfig` passed to `legion-jail` via `ANNOTATION_VM`.
-pub fn vm_config(
-    spec: &RunSpec,
-    vm: &VmRunSpec,
-    tap: String,
-    ip: std::net::Ipv4Addr,
-) -> legion_runtime::VmConfig {
-    let net = crate::net::network();
-    legion_runtime::VmConfig {
-        cpus: vm.cpus,
-        memory: vm.memory,
-        uefi: vm.uefi,
-        tap,
-        ip: format!("{ip}/{}", net.subnet.prefix),
-        gateway: net.gateway().to_string(),
-        ip6: None,
-        gateway6: None,
-        mtu: 1500,
-        dns: net.gateway().to_string(),
-        hostname: spec.hostname.clone().unwrap_or_else(|| spec.name.clone()),
-        disks: Vec::new(),
-        seed_iso: None,
-    }
 }
 
 /// Resource limits for a container or a build's `RUN` steps, held by
@@ -342,11 +305,6 @@ mod containers {
         leases: &Leases,
         spec: &RunSpec,
     ) -> Result<(String, legion_jail::Starting), Error> {
-        if spec.vm.is_some() && spec.network != Network::Bridge {
-            return Err(Error::Runtime(
-                "a VM container requires bridge networking".to_owned(),
-            ));
-        }
         let mut member = member_spec(spec)?;
         let mut pod = None;
         if spec.network != Network::Host {
@@ -385,17 +343,7 @@ mod containers {
                 )?;
                 if let Some((held, ip)) = &lease {
                     held.record(*ip, &id, &spec.ports)?;
-                    if let Some(vm_spec) = &spec.vm {
-                        let tap = net::attach_vm(sys, &id, *ip, &spec.ports)?;
-                        let cfg = vm_config(spec, vm_spec, tap, *ip);
-                        let json = serde_json::to_string(&cfg)
-                            .map_err(|e| Error::Runtime(format!("encoding VM config: {e}")))?;
-                        member
-                            .annotations
-                            .insert(legion_runtime::ANNOTATION_VM.to_owned(), json);
-                    } else {
-                        net::attach(sys, &id, *ip, &spec.ports)?;
-                    }
+                    net::attach(sys, &id, *ip, &spec.ports)?;
                 }
                 Ok::<_, Error>(())
             };

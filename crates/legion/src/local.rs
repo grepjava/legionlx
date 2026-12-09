@@ -188,26 +188,6 @@ pub enum Commands {
         #[command(flatten)]
         limits: LimitArgs,
 
-        /// Run a Linux image through FreeBSD's Linux ABI (`linux(4)`)
-        #[arg(long)]
-        linux: bool,
-
-        /// Run the image as a bhyve virtual machine (expects `/disk.img`)
-        #[arg(long)]
-        vm: bool,
-
-        /// Virtual CPUs for a `--vm` guest
-        #[arg(long, default_value_t = 1, value_name = "N")]
-        vm_cpus: u16,
-
-        /// Guest RAM for a `--vm` guest (e.g. 512m, 2g)
-        #[arg(long, default_value = "512m", value_name = "SIZE")]
-        vm_memory: String,
-
-        /// Boot loader for a `--vm` guest (`bhyveload` or `uefi`)
-        #[arg(long, value_enum, default_value_t = VmBootArg::Bhyveload)]
-        vm_boot: VmBootArg,
-
         /// Image to run [default: current directory's built image] and optional command
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
@@ -456,10 +436,6 @@ pub enum Commands {
         /// Path to Docker/Podman auth.json file
         #[arg(long, value_name = "PATH")]
         authfile: Option<PathBuf>,
-
-        /// Allow Linux images when no FreeBSD image is offered
-        #[arg(long)]
-        linux: bool,
 
         /// Image reference to pull
         reference: String,
@@ -932,8 +908,8 @@ fn on_exit(cli: &Cli, id: &str, rm: bool) -> Result<()> {
 
 /// The state directory's store and runtime. Both need to write there, even
 /// to read: a user's own directory is fine, another's is not.
-fn open_context(cli: &Cli, linux: bool) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
-    open_state(cli, linux).map_err(|e| {
+fn open_context(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
+    open_state(cli).map_err(|e| {
         let io = match e.downcast_ref::<legion_build::Error>() {
             Some(legion_build::Error::Io(io)) => Some(io),
             _ => e.downcast_ref::<std::io::Error>(),
@@ -985,7 +961,7 @@ fn build_registry_client(cli: &Cli) -> Result<Client> {
     Ok(client)
 }
 
-fn open_state(cli: &Cli, linux: bool) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
+fn open_state(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
     let sys: Arc<dyn Sys> = Arc::new(Shell::new());
     let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
     let zfs_root = resolve_zfs_root(cli, &*sys);
@@ -996,10 +972,12 @@ fn open_state(cli: &Cli, linux: bool) -> Result<(Arc<dyn Sys>, Arc<Store>, JailR
     let client = build_registry_client(cli)?;
 
     let images_dir = state_dir.join("images");
-    let store = Arc::new(
-        legion_build::store::open(sys.clone(), images_zfs.as_deref(), &images_dir, client)?
-            .with_linux(linux),
-    );
+    let store = Arc::new(legion_build::store::open(
+        sys.clone(),
+        images_zfs.as_deref(),
+        &images_dir,
+        client,
+    )?);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("legion"));
     let runtime = JailRuntime::new(
         sys.clone(),
@@ -1162,58 +1140,14 @@ pub struct BuildArgs {
     pub context: PathBuf,
 }
 
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VmBootArg {
-    Bhyveload,
-    Uefi,
-}
-
-#[derive(clap::Args, Debug)]
-pub struct VmBuildArgs {
-    /// Name and optional tag for the VM image [default: localhost/vm:latest]
-    #[arg(short = 't', long = "tag", value_name = "NAME[:TAG]")]
-    pub tag: Option<String>,
-
-    /// Path to an existing raw disk image to package as `/disk.img`
-    #[arg(long, value_name = "PATH", conflicts_with = "rootfs")]
-    pub disk: Option<PathBuf>,
-
-    /// Path to a FreeBSD rootfs directory to turn into `/disk.img` via `makefs`
-    #[arg(long, value_name = "DIR", conflicts_with = "disk")]
-    pub rootfs: Option<PathBuf>,
-
-    /// Disk size for `makefs` when building from `--rootfs` (e.g. 512m, 2g)
-    #[arg(long, value_name = "SIZE")]
-    pub size: Option<String>,
-
-    /// How the `/disk.img` layer is compressed
-    #[arg(long, alias = "compression-format", value_enum, default_value_t = Compression::Gzip)]
-    pub compression: Compression,
-
-    /// A label for the image (KEY=VALUE)
-    #[arg(long = "label", value_name = "KEY=VALUE")]
-    pub labels: Vec<String>,
-
-    /// An annotation for the image's manifest (KEY=VALUE)
-    #[arg(long = "annotation", value_name = "KEY=VALUE")]
-    pub annotations: Vec<String>,
-
-    /// The image's creation time, in seconds since 1970
-    #[arg(long, env = "SOURCE_DATE_EPOCH", value_name = "SECONDS")]
-    pub timestamp: Option<i64>,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum BuildTarget {
-    /// Build a FreeBSD jail OCI image from a Containerfile
+    /// Build an OCI container image from a Containerfile
     Jail(Box<BuildArgs>),
-    /// Build a bhyve VM OCI image containing `/disk.img`
-    Vm(VmBuildArgs),
 }
 
-/// `legion build`: a jail image from a Containerfile, as `legion local
-/// build`, or `legion build vm`. The store's flags may come before `vm` or
-/// after it; a jail build's flags only without `vm`.
+/// `legion build`: an OCI container image from a Containerfile, as `legion local
+/// build`.
 #[derive(clap::Args, Debug)]
 pub struct BuildCli {
     #[command(subcommand)]
@@ -1289,7 +1223,6 @@ pub async fn run_build(args: BuildCli) -> Result<()> {
         );
     }
     match args.kind {
-        Some(BuildTarget::Vm(vm)) => run_vm_build(&base, vm).await,
         Some(BuildTarget::Jail(build)) => {
             let cli = Cli {
                 command: Commands::Build(*build),
@@ -1317,50 +1250,6 @@ fn jail_flags_given(build: &BuildArgs) -> bool {
     }
     let bare = <Bare as clap::Parser>::try_parse_from(["build"]).map(|b| b.build);
     bare.map_or(true, |bare| format!("{bare:?}") != format!("{build:?}"))
-}
-
-async fn run_vm_build(cli: &Cli, vm: VmBuildArgs) -> Result<()> {
-    let (_, store, _) = open_context(cli, false)?;
-    let tag = vm.tag.unwrap_or_else(|| "localhost/vm:latest".to_owned());
-    let size = vm
-        .size
-        .as_deref()
-        .map(|s| {
-            legion_build::parse_size(s)
-                .filter(|&n| n > 0)
-                .with_context(|| format!("--size {s:?}: give a size such as 512m"))
-        })
-        .transpose()?;
-    let mut labels = BTreeMap::new();
-    for kv in vm.labels {
-        let (k, v) = kv
-            .split_once('=')
-            .with_context(|| format!("--label {kv:?} must be KEY=VALUE"))?;
-        labels.insert(k.to_owned(), v.to_owned());
-    }
-    let mut annotations = BTreeMap::new();
-    for kv in vm.annotations {
-        let (k, v) = kv
-            .split_once('=')
-            .with_context(|| format!("--annotation {kv:?} must be KEY=VALUE"))?;
-        annotations.insert(k.to_owned(), v.to_owned());
-    }
-    let image = legion_build::vm::build_vm(
-        &store,
-        legion_build::vm::VmBuildOptions {
-            tag: tag.clone(),
-            disk: vm.disk,
-            rootfs: vm.rootfs,
-            size,
-            compression: vm.compression,
-            labels,
-            annotations,
-            timestamp: vm.timestamp,
-        },
-    )
-    .await?;
-    println!("{}", image.references.first().unwrap_or(&tag));
-    Ok(())
 }
 
 /// Run a parsed `legion local` command.
@@ -1433,7 +1322,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             if record.is_some() && *backend == BuildBackend::Buildah {
                 bail!("--record: not supported with --backend buildah");
             }
-            let (_, store, runtime) = open_context(cli, false)?;
+            let (_, store, runtime) = open_context(cli)?;
             let tag = match tag {
                 Some(t) => t.clone(),
                 None => {
@@ -1556,7 +1445,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             record,
             refs,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let (source_image, target_str) = match refs.as_slice() {
                 [only] => {
                     // If `only` already names an image in the store, push it directly;
@@ -1614,7 +1503,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             reference,
             context,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let target_ref = Reference::parse(reference)?;
             let resolved_creds =
                 resolve_credentials(&target_ref.registry, creds.as_deref(), authfile.as_deref())?;
@@ -1658,7 +1547,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             target,
             sources,
         }) => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let target_ref = Reference::parse(target)?;
             let resolved_creds =
                 resolve_credentials(&target_ref.registry, creds.as_deref(), authfile.as_deref())?;
@@ -1694,7 +1583,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             record,
             reference,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let r = Reference::parse(reference)?;
             let creds = resolve_credentials(&r.registry, creds.as_deref(), authfile.as_deref())?;
             let (digest, _) = store
@@ -1714,7 +1603,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             record,
             reference,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let r = Reference::parse(reference)?;
             let creds = resolve_credentials(&r.registry, creds.as_deref(), authfile.as_deref())?;
             let public = legion_build::sign::verifying_key(&legion_build::sign::read_key(key)?)?;
@@ -1757,7 +1646,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             authfile,
             reference,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let r = Reference::parse(reference)?;
             let creds = resolve_credentials(&r.registry, creds.as_deref(), authfile.as_deref())?;
             let private = legion_build::sign::signing_key(&legion_build::sign::read_key(key)?)?;
@@ -1807,7 +1696,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         }
 
         Commands::Sbom { output, image } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let local = store
                 .find(image)?
                 .ok_or_else(|| anyhow::anyhow!("{image}: no such local image"))?;
@@ -1849,7 +1738,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             authfile,
             reference,
         }) => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let r = Reference::parse(reference)?;
             let resolved_creds =
                 resolve_credentials(&r.registry, creds.as_deref(), authfile.as_deref())?;
@@ -1868,7 +1757,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             record,
             args,
         } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let (image_ref, out_path) = match (output, args.as_slice()) {
                 (Some(out), [img]) => (img.clone(), out.clone()),
                 (Some(out), []) => (default_local_image_for_cwd(), out.clone()),
@@ -1984,7 +1873,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
                 checked_something = true;
             }
 
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             // A directory's image is tagged as `legion build` tags it.
             let img_lookup = if target == "." {
                 default_local_image_for_cwd()
@@ -2043,10 +1932,9 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         Commands::Pull {
             creds,
             authfile,
-            linux,
             reference,
         } => {
-            let (_, store, _) = open_context(cli, *linux)?;
+            let (_, store, _) = open_context(cli)?;
             let r = Reference::parse(reference)?;
             let resolved_creds =
                 resolve_credentials(&r.registry, creds.as_deref(), authfile.as_deref())?;
@@ -2058,7 +1946,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         }
 
         Commands::Load { name, archive } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let img = store.load(archive, name.as_deref()).await?;
             println!(
                 "Loaded {} ({})",
@@ -2105,7 +1993,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         }
 
         Commands::Images => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             let images = store.images()?;
             let w = images
                 .iter()
@@ -2152,7 +2040,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         }
 
         Commands::Prune { cache, images } => {
-            let (_, store, runtime) = open_context(cli, true)?;
+            let (_, store, runtime) = open_context(cli)?;
             if *images {
                 #[cfg(unix)]
                 use legion_runtime::Runtime;
@@ -2172,7 +2060,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
         }
 
         Commands::Rmi { references } => {
-            let (_, store, _) = open_context(cli, true)?;
+            let (_, store, _) = open_context(cli)?;
             // Each that can go goes, as with `docker rmi`; then the
             // command fails if any could not.
             let mut missing = Vec::new();
@@ -2264,15 +2152,10 @@ async fn containers(cli: &Cli) -> Result<()> {
             sysv,
             params,
             limits,
-            linux,
-            vm,
-            vm_cpus,
-            vm_memory,
-            vm_boot,
             args,
         } => {
             require_root("run")?;
-            let (sys, store, runtime) = open_context(cli, *linux)?;
+            let (sys, store, runtime) = open_context(cli)?;
             let (image_ref, cmd_args) = match args.split_first() {
                 Some((img, rest)) => (img.clone(), rest.to_vec()),
                 None => (default_local_image_for_cwd(), Vec::new()),
@@ -2291,22 +2174,6 @@ async fn containers(cli: &Cli) -> Result<()> {
             let image = store
                 .find(&image_ref)?
                 .with_context(|| format!("{image_ref}: image not known"))?;
-            if image.config.os == "linux" {
-                if !*linux {
-                    bail!(
-                        "{image_ref} is a Linux image; pass --linux to run it through FreeBSD's Linux ABI"
-                    );
-                }
-                // As Legion's agent does: the modules, and the fallback ELF
-                // brand set to Linux's where the host left it unset, so
-                // static Linux programs run. What cannot be done is said,
-                // and the run goes on, as `legion local doctor` tells the rest.
-                match legion_jail::enable_linux(sys.as_ref()) {
-                    Ok(None) => {}
-                    Ok(Some(note)) => eprintln!("warning: {note}"),
-                    Err(e) => eprintln!("warning: enabling Linux images: {e}"),
-                }
-            }
 
             let mut env_map = BTreeMap::new();
             for kv in env {
@@ -2338,30 +2205,13 @@ async fn containers(cli: &Cli) -> Result<()> {
                 .map(|p| p.parse())
                 .collect::<Result<Vec<legion_build::net::Port>, _>>()?;
             let network = match network {
-                NetworkArg::Host if *vnet || !ports.is_empty() || *vm => Network::Bridge,
+                NetworkArg::Host if *vnet || !ports.is_empty() => Network::Bridge,
                 NetworkArg::Host => Network::Host,
                 NetworkArg::Bridge => Network::Bridge,
-                NetworkArg::None if *vnet || !ports.is_empty() || *vm => {
-                    bail!("--network none cannot be used with --vnet, --publish, or --vm")
+                NetworkArg::None if *vnet || !ports.is_empty() => {
+                    bail!("--network none cannot be used with --vnet or --publish")
                 }
                 NetworkArg::None => Network::None,
-            };
-            let vm_spec = if *vm {
-                let mem = legion_build::parse_size(vm_memory)
-                    .filter(|&n| n > 0)
-                    .with_context(|| {
-                        format!("--vm-memory {vm_memory:?}: give a size such as 512m")
-                    })?;
-                if *vm_cpus == 0 {
-                    bail!("--vm-cpus must be at least 1");
-                }
-                Some(legion_build::runtime::VmRunSpec {
-                    cpus: *vm_cpus,
-                    memory: mem,
-                    uefi: *vm_boot == VmBootArg::Uefi,
-                })
-            } else {
-                None
             };
             if network == Network::Bridge {
                 legion_build::net::check_subnet()?;
@@ -2398,7 +2248,6 @@ async fn containers(cli: &Cli) -> Result<()> {
                 sysv: sysv.clone(),
                 limits: limits.parse()?,
                 cpuset: limits.cpuset_cpus.clone(),
-                vm: vm_spec,
             };
 
             // A signal now waits for the container, half made until then,
@@ -2484,7 +2333,7 @@ async fn containers(cli: &Cli) -> Result<()> {
         }
 
         Commands::Ps { all } => {
-            let (_, _, runtime) = open_context(cli, true)?;
+            let (_, _, runtime) = open_context(cli)?;
             let all_of = runtime.list(&[]).await?;
             // A member's address and ports are its pod's.
             let network = |c: &legion_runtime::ContainerSummary| {
@@ -2548,7 +2397,7 @@ async fn containers(cli: &Cli) -> Result<()> {
         }
 
         Commands::Logs { tail, container } => {
-            let (_, _, runtime) = open_context(cli, true)?;
+            let (_, _, runtime) = open_context(cli)?;
             use std::io::Write;
             let id = runtime.find(container)?;
             let mut chunks = runtime.logs(&id, false, *tail).await?;
@@ -2569,7 +2418,7 @@ async fn containers(cli: &Cli) -> Result<()> {
             command,
         } => {
             require_root("exec")?;
-            let (_, _, runtime) = open_context(cli, true)?;
+            let (_, _, runtime) = open_context(cli)?;
             let id = runtime.find(container)?;
             let exec = runtime.exec_inherit(&id, command, *interactive, *tty);
             // Dropped, the exec kills the command and what it started.
@@ -2586,7 +2435,7 @@ async fn containers(cli: &Cli) -> Result<()> {
 
         Commands::Stop { time, container } => {
             require_root("stop")?;
-            let (sys, _, runtime) = open_context(cli, true)?;
+            let (sys, _, runtime) = open_context(cli)?;
             let leases = legion_build::net::Leases::new(legion_build::net::LEASES);
             let id = runtime.find(container)?;
             let wait = Duration::from_secs(time.unwrap_or(10));
@@ -2600,7 +2449,7 @@ async fn containers(cli: &Cli) -> Result<()> {
         }
 
         Commands::OnExit { rm, id } => {
-            let (sys, _, runtime) = open_context(cli, true)?;
+            let (sys, _, runtime) = open_context(cli)?;
             let leases = legion_build::net::Leases::new(legion_build::net::LEASES);
             let done = match runtime.wait(id).await {
                 Ok(_) if *rm => legion_build::runtime::remove(&runtime, &*sys, &leases, id).await,
@@ -2617,7 +2466,7 @@ async fn containers(cli: &Cli) -> Result<()> {
 
         Commands::Rm { force, containers } => {
             require_root("rm")?;
-            let (sys, _, runtime) = open_context(cli, true)?;
+            let (sys, _, runtime) = open_context(cli)?;
             let leases = legion_build::net::Leases::new(legion_build::net::LEASES);
             for c in containers {
                 let id = runtime.find(c)?;
@@ -2668,23 +2517,20 @@ mod tests {
     }
 
     #[test]
-    fn the_stores_flags_go_before_vm_or_after_it() {
+    fn the_stores_flags_go_before_subcommand_or_after_it() {
         for args in [
-            &["--no-zfs", "vm", "--disk", "a.img"][..],
-            &["vm", "--no-zfs", "--disk", "a.img"][..],
+            &["--no-zfs", "jail", "-t", "app:1", "ctx"][..],
+            &["jail", "--no-zfs", "-t", "app:1", "ctx"][..],
         ] {
             let b = build(args).unwrap();
             assert!(b.no_zfs, "{args:?}");
-            assert!(matches!(b.kind, Some(BuildTarget::Vm(_))), "{args:?}");
+            assert!(matches!(b.kind, Some(BuildTarget::Jail(_))), "{args:?}");
             assert!(!jail_flags_given(&b.build), "{args:?}");
         }
         let jail = build(&["--no-zfs", "-t", "app:1", "ctx"]).unwrap();
         assert!(jail.kind.is_none());
         assert!(jail_flags_given(&jail.build));
         assert_eq!(jail.build.tag.as_deref(), Some("app:1"));
-        // A jail build's flag before `vm` is refused, not dropped.
-        let mixed = build(&["-t", "app:1", "vm", "--disk", "a.img"]).unwrap();
-        assert!(jail_flags_given(&mixed.build));
     }
 
     #[test]

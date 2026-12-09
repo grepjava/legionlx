@@ -271,22 +271,6 @@ pub fn attach(sys: &dyn Sys, pod: &str, ip: Ipv4Addr, ports: &[Port]) -> Result<
     Ok(())
 }
 
-/// Gives a VM pod a tap on the bridge, publishes `ports` to `ip`, and
-/// returns the tap device name for bhyve.
-pub fn attach_vm(sys: &dyn Sys, pod: &str, ip: Ipv4Addr, ports: &[Port]) -> Result<String, Error> {
-    let net = network();
-    let tap = net
-        .attach_tap(sys, pod)?
-        .ok_or_else(|| Error::Runtime("failed to allocate tap device for VM".to_owned()))?;
-    if !ports.is_empty()
-        && let Err(e) = sys.pf_load_anchor(&anchor(pod), &rdr_rules(ip, ports))
-    {
-        let _ = net.detach(sys, pod);
-        return Err(e.into());
-    }
-    Ok(tap)
-}
-
 /// Takes the pod's ports and epair away, wherever its jail end is. Both
 /// are tried; failing, the pod's address must stay taken, as its
 /// redirects may still be there for whoever had it next.

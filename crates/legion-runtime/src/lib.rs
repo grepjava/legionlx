@@ -14,57 +14,6 @@ use futures::stream::BoxStream;
 pub mod fence;
 pub mod supervise;
 
-/// The annotation a VM container's settings come in, as [`VmConfig`]'s
-/// JSON (DESIGN.md §6.8).
-pub const ANNOTATION_VM: &str = "legion.vm";
-
-/// Device emulation for a VM's persistent disk.
-pub use legion_api::service::VmDiskDriver;
-
-/// A persistent block disk attached to a bhyve virtual machine.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct VmDiskConfig {
-    /// Host path to the block device (e.g. `/dev/zvol/tank/legion/volumes/...`).
-    pub path: String,
-    /// Device emulation (`virtio-blk` or `nvme`).
-    pub driver: VmDiskDriver,
-    /// Attach read-only (`ro` option to bhyve).
-    #[serde(default)]
-    pub read_only: bool,
-    /// Optional disk serial (`ser=<serial>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub serial: Option<String>,
-}
-
-/// A container that is a bhyve virtual machine: what bhyve takes, and the
-/// pod's network as the guest is to configure it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct VmConfig {
-    pub cpus: u16,
-    /// Bytes.
-    pub memory: u64,
-    /// UEFI firmware and a cloud-init seed, not FreeBSD's loader.
-    pub uefi: bool,
-    /// The tap device the guest's network is (`tap<N>`).
-    pub tap: String,
-    /// `address/prefix`.
-    pub ip: String,
-    pub gateway: String,
-    pub ip6: Option<String>,
-    pub gateway6: Option<String>,
-    pub mtu: u32,
-    /// The resolver the guest asks.
-    pub dns: String,
-    pub hostname: String,
-    /// Extra persistent block disks attached at PCI slots 5..=30.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disks: Vec<VmDiskConfig>,
-    /// Pre-built NoCloud (`cidata`) seed ISO path (in task tmpfs) attached at
-    /// slot 4 (`ahci-cd`). When set, overrides the built-in network-only seed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed_iso: Option<String>,
-}
-
 pub trait Runtime: Send + Sync + 'static {
     /// Whether the node has the image `reference` names and `user` (a
     /// namespace) may use it without asking its registry: it was pulled
@@ -279,8 +228,6 @@ pub struct CachedImage {
     pub os: String,
     pub arch: String,
     pub layers: u32,
-    /// A VM image (`legion.vm.image`), not a jail's.
-    pub vm: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

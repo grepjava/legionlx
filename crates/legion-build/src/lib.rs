@@ -11,7 +11,6 @@ pub mod layer;
 pub mod record;
 pub mod remote;
 pub mod sign;
-pub mod vm;
 
 pub use legion_local::{
     CLUSTER_REGISTRY, Client, ClusterRegistryConfig, ClusterRegistryHandle, Config, Credentials,

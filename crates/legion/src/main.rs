@@ -193,12 +193,6 @@ enum Command {
         /// Serve HTTPS for routes with `tls` here, e.g. `0.0.0.0:443`.
         #[arg(long)]
         ingress_tls_listen: Option<SocketAddr>,
-        /// Run Linux images too (where an image offers no FreeBSD one),
-        /// through FreeBSD's Linux ABI: loads linux64 and the file systems
-        /// Linux programs expect. Placement can ask for such nodes with
-        /// `node.platform.linux == true`.
-        #[arg(long)]
-        linux: bool,
         /// This node is behind a NAT that no other node gets through (one
         /// that maps each destination apart, say): it reaches other nodes,
         /// but they reach it only once it has, and two such nodes never
@@ -1624,7 +1618,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             vip_password_file,
             ingress_listen,
             ingress_tls_listen,
-            linux,
             mesh_nat,
             mesh_relay,
             load_balancer_interface,
@@ -1700,7 +1693,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 vip,
                 ingress_listen,
                 ingress_tls_listen,
-                linux,
                 mesh_nat,
                 mesh_relay,
                 load_balancer_interface,
@@ -1823,6 +1815,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                 )
+                .with_writer(std::io::stderr)
                 .with_target(false)
                 .init();
             Box::pin(local::run_cli(&cli)).await
@@ -1833,6 +1826,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     tracing_subscriber::EnvFilter::try_from_default_env()
                         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
                 )
+                .with_writer(std::io::stderr)
                 .with_target(false)
                 .init();
             Box::pin(local::run_build(args)).await

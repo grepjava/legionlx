@@ -43,10 +43,6 @@ pub enum Loosening {
     Securelevel,
     /// `enforceStatfs: 1`.
     EnforceStatfs,
-    /// A container that is a bhyve virtual machine (`vm`): bhyve runs on
-    /// the host, as root and outside any jail, booting a disk image the
-    /// namespace supplies.
-    Vm,
     /// A Volume the host mounts over NFS from a server the namespace names
     /// (`driver: nfs`).
     NfsVolumes,
@@ -77,7 +73,6 @@ impl Loosening {
             Loosening::Sysvipc => "sysvipc",
             Loosening::Securelevel => "securelevel",
             Loosening::EnforceStatfs => "enforceStatfs",
-            Loosening::Vm => "vm",
             Loosening::NfsVolumes => "nfsVolumes",
             Loosening::IscsiVolumes => "iscsiVolumes",
             Loosening::PluginVolumes => "pluginVolumes",
@@ -187,17 +182,10 @@ impl Security {
     }
 }
 
-/// How the pod's containers, init containers included, loosen their jails;
-/// a VM among them, `vm`.
+/// How the pod's containers, init containers included, loosen their security defaults.
 pub fn pod_loosenings(pod: &PodSpec) -> BTreeSet<Loosening> {
     pod.containers()
-        .flat_map(|c| {
-            let mut l = c.security.loosenings();
-            if c.vm.is_some() {
-                l.insert(Loosening::Vm);
-            }
-            l
-        })
+        .flat_map(|c| c.security.loosenings())
         .collect()
 }
 
@@ -229,21 +217,10 @@ impl NamespaceSecurity {
         if refused.is_empty() {
             return None;
         }
-        let jails: Vec<&str> = refused
-            .iter()
-            .filter(|l| **l != Loosening::Vm)
-            .map(|l| l.as_str())
-            .collect();
-        let mut why = Vec::new();
-        if !jails.is_empty() {
-            why.push(format!("its containers' jails {}", jails.join(", ")));
-        }
-        if refused.contains(&Loosening::Vm) {
-            why.push("virtual machines (vm: bhyve runs on the host, outside any jail)".to_owned());
-        }
+        let items: Vec<&str> = refused.iter().map(|l| l.as_str()).collect();
         Some(format!(
-            "namespace {namespace} does not allow {}",
-            why.join(", nor ")
+            "namespace {namespace} does not allow its containers' jails {}",
+            items.join(", ")
         ))
     }
 }
@@ -317,28 +294,4 @@ mod tests {
         assert!(unknown.is_err());
     }
 
-    #[test]
-    fn a_vm_needs_its_namespace_to_allow_it() {
-        let p = pod("containers: [{ name: guest, image: x, vm: { memory: 1Gi } }]");
-        assert_eq!(
-            pod_loosenings(&p).into_iter().collect::<Vec<_>>(),
-            [Loosening::Vm]
-        );
-        let why = NamespaceSecurity::default().refusal("shop", &p).unwrap();
-        assert_eq!(
-            why,
-            "namespace shop does not allow virtual machines (vm: bhyve runs on the host, outside any jail)"
-        );
-        let ns: NamespaceSecurity = serde_yaml_ng::from_str("allow: [vm]").unwrap();
-        assert!(ns.refusal("shop", &p).is_none());
-        // Jails and a VM refused together, each said.
-        let both = pod(
-            "containers: [{ name: guest, image: x, vm: { memory: 1Gi }, security: { allow: [rawSockets] } }]",
-        );
-        let why = NamespaceSecurity::default().refusal("shop", &both).unwrap();
-        assert!(
-            why.contains("jails rawSockets, nor virtual machines"),
-            "{why}"
-        );
-    }
 }

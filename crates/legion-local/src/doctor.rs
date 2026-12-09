@@ -20,18 +20,15 @@ pub enum Operation {
     Limits,
     /// `-v` and `RUN --mount`
     Mounts,
-    /// Linux images
-    Linux,
 }
 
 impl Operation {
-    pub const ALL: [Operation; 6] = [
+    pub const ALL: [Operation; 5] = [
         Operation::Build,
         Operation::Run,
         Operation::Vnet,
         Operation::Limits,
         Operation::Mounts,
-        Operation::Linux,
     ];
 }
 
@@ -149,11 +146,7 @@ pub fn examine(sys: &dyn Sys, host: &Host, operations: &[Operation]) -> Report {
     }
     add(&[Limits], &mut || check::racct(sys));
     add(&[Mounts], &mut || check::module(sys, "nullfs"));
-    add(&[Mounts, Linux], &mut || check::module(sys, "tmpfs"));
-    for name in check::LINUX_MODULES.iter().filter(|m| **m != "tmpfs") {
-        add(&[Linux], &mut || check::module(sys, name));
-    }
-    add(&[Linux], &mut || check::linux_static(sys));
+    add(&[Mounts], &mut || check::module(sys, "tmpfs"));
     for name in ["pf", "if_bridge", "if_epair"] {
         add(&[Vnet], &mut || check::module(sys, name));
     }
@@ -202,7 +195,6 @@ fn operation_name(operation: Operation) -> &'static str {
         Operation::Vnet => "vnet",
         Operation::Limits => "limits",
         Operation::Mounts => "mounts",
-        Operation::Linux => "linux",
     }
 }
 
@@ -365,10 +357,10 @@ mod tests {
     #[test]
     fn a_module_this_host_lacks_blocks_what_needs_it() {
         let sys = fit();
-        sys.remove_module("linprocfs");
-        let report = examine(&sys, &host(), &[Linux, Mounts]);
-        assert_eq!(status(&report, Linux), Status::Blocked);
-        assert_eq!(status(&report, Mounts), Status::Ready);
+        sys.remove_module("nullfs");
+        let report = examine(&sys, &host(), &[Mounts, Run]);
+        assert_eq!(status(&report, Mounts), Status::Blocked);
+        assert_eq!(status(&report, Run), Status::Ready);
     }
 
     #[test]

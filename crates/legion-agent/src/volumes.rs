@@ -67,24 +67,14 @@ pub(crate) enum Error {
     Rejected(String),
 }
 
-/// Where a pod volume lives on the host: a directory to nullfs-mount into
-/// jails, or a ZFS zvol device (`/dev/zvol/...`) to attach to a bhyve VM.
+/// Where a pod volume lives on the host: a directory to mount into containers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Source {
     Dir(String),
-    Block(String),
 }
 
 /// Where each pod volume is on the host, by pod volume name.
 pub(crate) type Sources = BTreeMap<String, Source>;
-
-/// The host block device path for a VM's block volume, if prepared.
-pub(crate) fn block_path<'a>(sources: &'a Sources, name: &str) -> Option<&'a str> {
-    match sources.get(name) {
-        Some(Source::Block(path)) => Some(path.as_str()),
-        _ => None,
-    }
-}
 
 /// What the node's volumes need, from the agent's context.
 pub(crate) struct Places<'a> {
@@ -246,21 +236,15 @@ async fn ready(
 ) -> Result<Source, Error> {
     let namespace = a.key.namespace.as_str();
     let failed = |e: String| Error::Failed(format!("volume {name}: {e}"));
-    let is_vm = a.spec.pod.vm().is_some();
     if v.claim.is_some() && spec.driver != VolumeDriver::Zfs {
         return Err(Error::Rejected(format!(
             "volume {name}: a claim is for a ZFS volume, not {}",
             spec.driver.as_str()
         )));
     }
-    if is_vm && (spec.driver != VolumeDriver::Zfs || !spec.volume_mode.is_block()) {
+    if spec.volume_mode.is_block() {
         return Err(Error::Rejected(format!(
-            "volume {name}: VM pods only attach ZFS volumes with volumeMode: block"
-        )));
-    }
-    if !is_vm && spec.volume_mode.is_block() {
-        return Err(Error::Rejected(format!(
-            "volume {name}: volumeMode: block is only for VM pods"
+            "volume {name}: volumeMode: block is not supported for container pods"
         )));
     }
     let task_dir = task_volume(p.files_dir, &a.uid, &v.name);
@@ -273,7 +257,6 @@ async fn ready(
                     "volume {name}: this node has no ZFS dataset for volumes"
                 ))
             })?;
-            let is_block = spec.volume_mode.is_block();
             let step = a.spec.snapshot.clone().filter(|_| v.claim.is_some());
             let result = crate::task::blocking(sys, move |sys| {
                 let path = zfs(sys, &dataset, &spec)?;
@@ -284,15 +267,7 @@ async fn ready(
             })
             .await;
             drop(guard);
-            result
-                .map(|path| {
-                    if is_block {
-                        Source::Block(path)
-                    } else {
-                        Source::Dir(path)
-                    }
-                })
-                .map_err(failed)
+            result.map(Source::Dir).map_err(failed)
         }
         VolumeDriver::Nfs => {
             drop(guard);
@@ -926,9 +901,11 @@ fn tmpfs(sys: &dyn Sys, dir: &Path, size: Option<u64>) -> Result<String, String>
 pub(crate) fn mounts(c: &legion_api::service::Container, sources: &Sources) -> Vec<Mount> {
     c.volume_mounts
         .iter()
-        .filter_map(|m| match sources.get(&m.name) {
-            Some(Source::Dir(source)) => Some(Mount::nullfs(source, &m.path, m.read_only)),
-            _ => None,
+        .filter_map(|m| {
+            let Some(Source::Dir(source)) = sources.get(&m.name) else {
+                return None;
+            };
+            Some(Mount::nullfs(source, &m.path, m.read_only))
         })
         .collect()
 }

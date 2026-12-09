@@ -94,9 +94,6 @@ pub trait Sys: Send + Sync {
     fn bridge_create(&self, name: &str) -> Result<()>;
     /// Creates an epair in the host stack.
     fn epair_create(&self) -> Result<Epair>;
-    /// Creates a tap in the host stack (a VM's network), named `tap<N>`;
-    /// renamed, its device keeps that name.
-    fn tap_create(&self) -> Result<String>;
     fn interface_destroy(&self, name: &str) -> Result<()>;
     /// Renames a host interface (at most 15 characters).
     fn interface_rename(&self, name: &str, new_name: &str) -> Result<()>;
@@ -394,15 +391,6 @@ pub trait Sys: Send + Sync {
     /// volume plugins are; its standard output if it succeeds.
     /// [`Error::NotFound`] if there is no such program.
     fn run_program(&self, program: &str, args: &[&str], input: &str) -> Result<String>;
-    /// Builds an ISO 9660 image at `iso` from the directory `dir` with volume
-    /// label `label` (`makefs -t cd9660 -o rockridge -o label=<label>`).
-    fn makefs_iso(&self, iso: &std::path::Path, dir: &std::path::Path, label: &str) -> Result<()> {
-        let _ = (iso, dir, label);
-        Err(Error::Failed {
-            command: "makefs".to_owned(),
-            message: "not supported here".to_owned(),
-        })
-    }
     /// Unmounts `path`, forcibly: callers unmount only what nothing uses.
     fn unmount(&self, path: &str) -> Result<()>;
     /// Mount points at or below `prefix`.

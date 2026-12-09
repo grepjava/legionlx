@@ -1,233 +1,227 @@
 # Linux port roadmap
 
-Written 20 November 2026, at main 2ce337b. A plan, not a commitment: it
-says what a Linux node of Legion would take, in what order, and how each
-step is known to be done. Nothing here is built yet.
-
 **Status: active in `legionlx`** (forked from `grepjava/legion` at `2c08345a`).
-This repository tracks Legion's port to Linux while keeping the product name,
-binary (`legion`), API, CLI, and console unchanged.
+This repository is a **Linux-only** port of **Legion**: FreeBSD-specific layers
+(jails, `pf`, `rctl`, `CARP`, `bhyve`, and the FreeBSD Linuxulator) are
+**replaced in-place** with Linux equivalents rather than maintained alongside
+them. The product name, binary (`legion`), API, CLI, and web console remain
+**Legion**.
 
 ## Goal
 
-A Legion node that runs on Linux: the same daemon, the same API, CLI and
-console, the same objects (Services, Jobs, Volumes, Routes, policies),
-joining the same clusters as FreeBSD nodes. On Linux a pod's containers
-run under **crun**, the OCI runtime; isolation is Linux namespaces, limits
-are cgroups v2, the pod network is a bridge, veth pairs and nftables, and
-storage is OpenZFS, as on FreeBSD.
+A native Linux **Legion** orchestrator: the same daemon, API, CLI, web console,
+and object model (`Service`, `Job`, `CronJob`, `Volume`, `Route`,
+`NetworkPolicy`, `Namespace`, RBAC), targeting **Linux-only clusters first**
+while keeping the wire protocol, gRPC API, Raft store, WireGuard mesh format,
+and `Platform.os` matching compatible with upstream FreeBSD Legion nodes.
 
-What does not change: Legion is FreeBSD-first. The FreeBSD node keeps its
-own jail runtime, pf and rctl; nothing in it is reshaped to suit Linux
-beyond moving it behind the interfaces below. Linux images on FreeBSD
-nodes keep running through the Linux ABI (`--linux`, docs/LINUX.md).
+- **Runtime**: Replace FreeBSD jails (`legion-jail`) with **crun** (`legion-crun`),
+  the OCI runtime; isolation is Linux namespaces under Legion's own supervisor.
+- **Limits & accounting**: Replace `rctl` and `kern.proc.vmmap` with **cgroups v2**.
+- **Networking**: Replace `epair`, `ifconfig`, `pf`, and `CARP` with a Linux
+  bridge (`legion0`), `veth` pairs, **nftables** (`table inet legion`),
+  WireGuard via netlink/`wg`, and gratuitous ARP / unsolicited NA for `--vip`.
+- **Storage**: Keep **OpenZFS** required (`--zfs-root`) for image layers,
+  clones, Volumes, snapshots, and `zfs send`/`receive`.
+- **Removals**: Remove **bhyve** VM pods (and VM disk `zvol` / cloud-init /
+  bhyve builder support) and FreeBSD's Linuxulator (`--linux` / `linux_abi`)
+  completely. FreeBSD continues to live in upstream `grepjava/legion`; `legionlx`
+  does not carry a dual-OS abstraction seam.
 
 ## Why crun
 
-crun and runc implement the same OCI runtime spec and command line
-(`create`, `start`, `state`, `kill`, `delete`, `exec`), so Legion writes
-to that interface and either works. crun is the default:
+`crun` and `runc` implement the same OCI runtime spec and command line
+(`create`, `start`, `state`, `kill`, `delete`, `exec`), so Legion writes to
+that interface and either works. `crun` is the default:
 
-- Small and fast to start, written in C, with no runtime of its own to
-  carry: it suits a single-binary orchestrator.
+- Small and fast to start, written in C, with no runtime of its own to carry:
+  it suits a single-binary orchestrator.
 - cgroups v2 first, which is what Legion's limits use.
-- Also a library (`libcrun`), should Legion later call it in-process
-  rather than run it per operation.
-- The default runtime of Podman on Fedora and RHEL: well proven.
+- Also available as a library (`libcrun`), should Legion later call it
+  in-process rather than spawning per operation.
+- Default runtime of Podman on Fedora and RHEL: well proven.
 
-`--oci-runtime <PATH>` picks another; the Linux lab runs the suite under
-runc too, so neither becomes a dependency by accident. youki (Rust) is
-worth watching as a library Legion could link, once it is as proven.
+`--oci-runtime <PATH>` selects another OCI runtime; the Linux qualification lab
+runs the suite under `runc` as well so neither becomes an accidental
+dependency. `youki` (Rust) remains worth watching as an embeddable library once
+mature.
 
-## Where Linux goes in
+## What gets replaced or removed
 
-Most of Legion already builds and runs off FreeBSD: the manager, the
-Raft store, the API, the CLI, the console, the scheduler, `legion-image`'s
-registry and OCI handling, `legion-net`'s DNS server and address plans.
-The FreeBSD-specific part is about 16k lines:
+Most of Legion is already OS-independent: the manager, Raft store (`openraft` +
+`redb`), gRPC API, CLI, TUI (`legion top`), web console, scheduler,
+`legion-image` registry/OCI handling, and `legion-net` DNS server and address
+plans. The FreeBSD-specific parts (~16k lines) are replaced or deleted in-place:
 
-| Today (FreeBSD) | Where | On Linux |
+| Upstream (FreeBSD) | Crate / location | In `legionlx` (Linux) |
 |---|---|---|
-| Jails, the shim supervising them | `legion-jail` | crun, under Legion's own supervisor |
-| `Sys`: about 100 host calls (jail, epair, ifconfig, CARP, rctl, pf, zfs, mounts) | `legion-sys` | a Linux host layer (netlink, cgroupfs, nft, zfs, mount) |
-| Bridge, epair per pod, pf anchors (Service addresses, policy, NAT), WireGuard via ifconfig | `legion-net` | bridge, veth per pod, nftables tables, WireGuard via netlink and `wg` |
-| The agent counting each container's memory (`kern.proc.vmmap`) and killing over it | `legion-sys` memory.rs | `memory.max`: the kernel does it, counting shared pages once |
-| CARP for `--vip` | `legion-manager` vip | the leader announcing the address (gratuitous ARP and unsolicited NA) |
-| bhyve tasks | `legion-jail` vm.rs | not ported (KVM later, if a workload asks) |
-| `legion build`: `RUN` steps in jails, layers from ZFS diffs (about 9k lines) | `legion-build` | `RUN` steps as crun containers, the same layers (phase 5) |
-| `legion local`: one machine, no cluster (about 2.6k lines) | `legion-local` | on the crun runtime and Linux pod network (phase 5) |
+| Jails + `legion-jail-shim` | `legion-jail` | **Replaced** by `legion-crun` (`crun` + Legion's supervisor) |
+| bhyve VM pods, `zvol` VM disks, cloud-init seed ISOs | `legion-jail/src/vm.rs`, `legion-api`, `legion-agent`, `legion-console`, `legion-net/tests/bhyve*`, `legion/tests/vm.rs` | **Removed** |
+| bhyve VM builder | `legion-build/src/vm.rs` | **Removed** |
+| FreeBSD Linuxulator (`--linux`, `linux_abi`) | `legion-jail`, `legion-agent`, `legion-api`, `legion-console`, `legion` | **Removed** (Linux images run natively) |
+| `Sys` host calls (`jail`, `epair`, `ifconfig`, `CARP`, `rctl`, `pf`, `pffix`, `zfs`, `mount`) | `legion-sys` | **Replaced** in-place with Linux calls (netlink/`ip`, `cgroupfs` v2, `nft`, `zfs`, `mount`) |
+| `kern.proc.vmmap` memory killer | `legion-sys/src/memory.rs`, `legion-agent/src/memory.rs` | **Replaced** by cgroups v2 `memory.max` + `memory.current` / `cpu.stat` |
+| Bridge, `epair` per pod, `pf` anchors (VIPs, policy, NAT), WireGuard via `ifconfig` | `legion-net` | **Replaced** with bridge `legion0`, `veth` per pod, `nftables` (`table inet legion`), WireGuard via netlink/`wg` |
+| CARP for `--vip` | `legion-manager` (`vip`) | **Replaced** by leader-announced VIP (gratuitous ARP / unsolicited NA) |
+| `legion build` (`RUN` steps in jails, ZFS diff layers) | `legion-build` | **Replaced** with short-lived `crun` containers on ZFS clones (phase 5) |
+| `legion local` (single-host jails) | `legion-local` | **Replaced** with `legion-crun` + Linux pod network (phase 5) |
+| FreeBSD rc.d scripts, port, `pkg` release tarball | `packaging/freebsd` | **Replaced** with systemd unit, `.deb`, `.rpm`, Linux tarball (phase 4) |
 
-The seam for the runtime exists: `legion_runtime::Runtime` (`pull`,
-`create`, `start`, `stop`, `pause`, `resume`, `remove`, `inspect`, `wait`,
-`exec`…, `logs`, `list`, `events`) was written for a second
-implementation, and Podman was one until phase 5. The host and network
-side has no such seam yet: `Sys` names FreeBSD's tools, and the agent and
-`legion-net` call them directly. Phase 1 makes that seam.
+`legion_runtime::Runtime` (`pull`, `create`, `start`, `stop`, `pause`, `resume`,
+`remove`, `inspect`, `wait`, `exec`…, `logs`, `list`, `events`) already defines
+the container runtime boundary; `legion-crun` implements it directly in place
+of `legion-jail`.
 
 ## Phases
 
-Each phase ends with a **Done when**, checked in the lab, as Legion's
-other phases are.
+Each phase ends with a **Done when** verified in the Linux lab.
 
-### Phase 0: a spike (a few days)
+### Phase 0: Linux baseline and bhyve / FreeBSD removal (1 to 2 weeks)
 
-Build the daemon for `x86_64-unknown-linux-gnu`, run it manager-only
-(`--no-agent`) on a Linux VM, join it to a FreeBSD cluster, and list what
-breaks. Audit every `cfg(target_os)` and `cfg(unix)` (about 20 files) and
-every place a FreeBSD tool is assumed.
+- Build the workspace for `x86_64-unknown-linux-gnu` and audit every
+  `cfg(target_os)` and `cfg(unix)` site (~20 files).
+- Remove **bhyve** across the workspace: `legion-jail/src/vm.rs`,
+  `legion-build/src/vm.rs`, VM/bhyve specs and fields in `legion-api` /
+  `legion-agent` / `legion-console` / CLI, and bhyve tests
+  (`crates/legion-net/tests/bhyve*`, `crates/legion/tests/vm.rs`).
+- Remove FreeBSD Linuxulator (`--linux` / `linux_abi`) plumbing and FreeBSD
+  `jail` security/VuXML-only assumptions where they block Linux builds.
+- Run the daemon manager-only (`--no-agent`) on Linux and verify Raft leader
+  election, API, CLI, and web console.
 
-**Done when** a Linux manager holds a Raft seat in a cluster whose
-FreeBSD worker runs a Service, serves the console, and survives a change
-of leader, with the list of breaks written down here.
+**Done when** `bhyve` and Linuxulator code are removed, `cargo build --workspace`
+and non-host unit tests pass on Linux, and a Linux manager (`--no-agent`)
+initializes a cluster, serves the console, and survives leader failover.
 
-### Phase 1: a platform seam (2 to 3 weeks)
+### Phase 1: Linux host layer and `legion-crun` runtime (3 to 4 weeks)
 
-Split what the agent asks of the host into interfaces at the level of
-what it means, not which tool does it: a pod network (attach a pod, guard
-it, publish a Service, NAT out), a mesh (WireGuard peers), volumes
-(create, snapshot, send, receive, mount into a pod), limits (set, read
-usage), and the node's facts (platform, capacity, what `doctor` finds).
-The FreeBSD implementations are today's code, moved; `Sys` stays as
-FreeBSD's tool layer under them. `FakeSys` tests keep passing unchanged.
+- **Host layer (`legion-sys`)**: Replace FreeBSD tool calls (`jail`, `epair`,
+  `ifconfig`, `pf`, `pffix`, `rctl`, `CARP`, `vmmap`) with Linux operations:
+  netlink/`ip`, `cgroupfs` v2, `nft`, `zfs`, `mount`, and Linux host facts/CPU/
+  memory collection. Update `FakeSys` so unit tests remain fast and hermetic.
+- **Runtime (`legion-crun`, replacing `legion-jail`)**: Implement
+  `legion_runtime::Runtime` on top of `crun` (and configurable via
+  `--oci-runtime`):
+  - A pod owns a network namespace held by a bind mount
+    (`/run/netns/legion-<uid>`), so no pause process is needed.
+  - Each container is an OCI container joined to the pod's network and IPC
+    namespaces, with its own mount, PID, and UTS namespaces.
+  - Rootfs is an OpenZFS clone of the image's top layer; Secrets and Configs
+    are bind-mounted from the task's tmpfs.
+  - Security defaults drop Linux capabilities, apply seccomp/masked paths, and
+    map Legion's `security` policy cleanly to Linux capabilities / options.
+- **Supervision**: Replace `legion-jail-shim` with Legion's container
+  supervisor as the container parent: captures stdout/stderr, preserves the
+  last 1 MiB at teardown, records exit codes, and survives daemon restarts so
+  the agent adopts running pods on startup. `exec` and interactive terminals go
+  through `crun exec` with a console socket.
+- **Limits & metrics**: Set `memory.max`, `cpu.max`, and `pids.max` in the OCI
+  spec's `linux.resources`; read usage for `legion usage`, autoscaling, and
+  Prometheus metrics from `memory.current` and `cpu.stat` in the pod's cgroup.
+  Remove Legion's userspace memory killer (`memory.rs`).
+- **Host checks**: Update `legion doctor` for Linux: unified cgroups v2, `crun`
+  present and supported version, `nft`, `wireguard` and `zfs` kernel modules,
+  IP forwarding, and `br_netfilter` settings.
 
-`Platform.os` is already reported by nodes and used by the scheduler to
-match images (`Platform::runs`); a Linux node reports `linux`, and only
-Linux images are placed on it.
+**Done when** `legion-jail` is replaced by `legion-crun`, `legion-sys` targets
+Linux natively, unit tests pass with `FakeSys`, and `legion doctor` accurately
+verifies a Linux host.
 
-**Done when** the FreeBSD node runs through the new interfaces with no
-change in behaviour: the full qualification suite passes on FreeBSD, and
-the agent no longer names a FreeBSD tool outside the FreeBSD
-implementations.
+### Phase 2: Single Linux node runs Services (2 to 3 weeks)
 
-### Phase 2: one Linux node runs a Service (3 to 4 weeks)
+- **Pod network (`legion-net`)**: Replace `epair`/`pf` setup with bridge
+  `legion0`, a `veth` pair per pod (host end `lp<uid12>`), addresses from the
+  node's IPv4 `/24` and IPv6 prefix, and Legion's DNS resolver on the bridge
+  gateway. Configure outbound NAT in a dedicated nftables table
+  (`table inet legion`) without touching other host tables.
+- **Storage**: Wire OpenZFS (`--zfs-root`) on Linux for image layers, clones,
+  Volumes, and snapshots.
+- **Scheduling**: Node reports `Platform.os = linux`; Linux OCI images schedule
+  and run natively without translation.
 
-- **Runtime** (`legion-crun`, implementing `Runtime`). A pod is a
-  network namespace held by a bind mount (`/run/netns/legion-<uid>`), so
-  no pause process is needed; each container is a crun container whose
-  OCI spec joins that namespace and has its own mount, PID and UTS
-  namespaces, and IPC shared within the pod. The rootfs is a ZFS clone of
-  the image's top layer, as on FreeBSD. Secrets and Configs are bind
-  mounts from the task's tmpfs.
-- **Supervision.** Legion's supervisor stays the containers' parent, as
-  the jail shim is now and Podman's conmon was: it holds stdout and
-  stderr, keeps the last 1 MiB at teardown, records the exit code, and
-  survives a daemon restart, so the agent adopts running pods as it does
-  jails. `exec` and terminals go through `crun exec` with a console
-  socket.
-- **Limits.** The OCI spec's `linux.resources`: `memory.max`, `cpu.max`,
-  `pids.max`. Usage for `legion usage`, autoscaling and metrics comes
-  from `memory.current` and `cpu.stat` of the pod's cgroup. No memory
-  killer of Legion's own on Linux.
-- **Pod network.** Bridge `legion0`, a veth pair per pod (host end
-  `lp<uid12>`, as now), addresses from the node's /24 and its IPv6 twin,
-  Legion's DNS on the gateway. Outbound NAT in an nftables table of
-  Legion's own (`table inet legion`), never touching the host's other
-  tables, as Legion owns only `legion/*` anchors in pf.
-- **Storage.** OpenZFS required, as `--zfs-root` is on FreeBSD; image
-  layers, Volumes and snapshots work as they do there.
-- **Host checks.** `legion doctor` on Linux: cgroups v2 unified, crun
-  present and recent enough, nft, the wireguard and zfs modules,
-  forwarding, and br_netfilter's settings.
+**Done when** a single Linux node deploys, probes, scales, updates, and rolls
+back real Linux Services (e.g. Postgres 17, Node 22, nginx with default
+configs), supports `logs`, `exec`, and `port-forward`, enforces cgroups v2
+memory/CPU limits, and adopts running tasks across a daemon restart.
 
-**Done when** the lab's first test runs on a Linux node: a Service of a
-Linux image (Postgres 17 and Node 22, which don't run under FreeBSD's
-Linux ABI, and nginx with its defaults, which needs a workaround there)
-is deployed, probed, scaled, updated and rolled
-back, its logs and exec work, a memory limit holds, and the agent
-restarted adopts its tasks.
+### Phase 3: Multi-node Linux clusters (3 to 4 weeks)
 
-### Phase 3: Linux in the cluster (3 to 4 weeks)
+- **Mesh**: WireGuard via netlink and `wg`, keeping the same keys, addressing,
+  and NAT relay rules as `legion-net::mesh` (preserving wire interoperability
+  with upstream FreeBSD Legion nodes).
+- **Services**: Service VIPs and published ports as nftables DNAT distributed
+  across ready endpoints (`numgen random` or hash maps), updated in place as
+  endpoints change.
+- **Network policy**: Per-pod nftables sets and rules in `table inet legion`:
+  ingress allowed by namespace/label, egress limits, DNS always allowed, and
+  the pod guarded before container start.
+- **Ingress**: Enable the Rust Route proxy on Linux nodes (`legion.ingress`).
+- **Volumes across nodes**: Live moves, migration on drain, backups, and
+  restores via `zfs send`/`receive` over agent sessions.
 
-- **Mesh.** WireGuard by netlink and `wg`, the same keys, addresses and
-  NAT relay rules as `legion-net::mesh`; Linux and FreeBSD nodes peer
-  with each other.
-- **Services.** Service addresses and published ports as nftables DNAT,
-  spread across ready endpoints (`numgen random` or hash maps), with the
-  same tables updated in place as endpoints change.
-- **Network policy.** Per-pod sets and rules in Legion's table: ingress
-  allowed by namespace and label, egress limits, DNS always allowed, the
-  pod guarded before it starts (as phase "guard new pods" does with pf).
-- **Ingress.** The agent's Route proxy is Rust already; it needs only
-  the node to be marked `legion.ingress`.
-- **Volumes across nodes.** Moves, migration on drain, backups and
-  restores over the agents' sessions, as now (zfs send and receive are the
-  same on Linux).
+**Done when** the multi-node qualification suite passes on a 3-node Linux cluster
+(cross-node pod networking over WireGuard, Service VIPs, network policy
+enforcement, and stateful Postgres migration on node drain), and wire
+compatibility is verified against an upstream FreeBSD Legion node.
 
-**Done when** the cluster test passes on a mixed cluster (a FreeBSD
-manager, a Linux worker and a FreeBSD worker): pods reach each other
-across the mesh both ways, a Service on the Linux node answers at its
-address from the other two, a policy refuses what it should, and a
-stateful Postgres moves from a Linux node to another Linux node on drain.
+### Phase 4: Operations, feature parity, and packaging (3 to 4 weeks)
 
-### Phase 4: the rest, and packaging (3 to 4 weeks)
+- NFS and iSCSI Volumes (`mount.nfs`, `open-iscsi`) and database replication
+  plugins (PostgreSQL, MySQL, MariaDB, Redis/Valkey).
+- `--vip`: leader takes the address and announces it via gratuitous ARP /
+  unsolicited NA; a new leader takes it over during election.
+- Stateful update snapshots, init containers, Jobs and CronJobs, image pinning
+  and pruning, and console updates (Linux `doctor`/host views, removing
+  FreeBSD/bhyve/jail terminology where replaced).
+- Packaging: systemd unit (`legion.service`), `.deb` and `.rpm` packages
+  depending on `crun`, `nftables`, `wireguard-tools`, and OpenZFS; Linux
+  release tarballs (`amd64`, then `arm64`).
+- Docs: Linux install guide and updated `README.md`, `docs/DESIGN.md`, and
+  `docs/COMPARISON.md`.
 
-- NFS and iSCSI Volumes (`mount.nfs`, open-iscsi) and volume plugins.
-- `--vip`: the leader takes the address and announces it; a new leader
-  takes it over within the election.
-- Stateful updates' snapshots, init containers, Jobs and CronJobs, image
-  pins and pruning, the console's Linux pages (what `doctor` finds).
-- Packages: a systemd unit, `.deb` and `.rpm` naming crun, nftables,
-  wireguard-tools and OpenZFS; a release tarball like FreeBSD's.
-- Docs: a Linux section in DESIGN.md, the install guide, and
-  COMPARISON.md saying what a Linux node is and isn't.
+**Done when** the qualification suite passes cleanly on a 3-node Linux lab
+under `crun` and again under `runc`, leaving no orphaned namespaces, cgroups,
+veth interfaces, or nftables rules.
 
-**Done when** the qualification suite, less the FreeBSD-only tests (jails
-by name, bhyve, the Linux ABI, and, until phase 5, `legion local` and
-builds), passes on a
-three-node Linux lab and on a mixed lab, under crun and again under runc,
-with no leftovers.
+### Phase 5: `legion build` and `legion local` on Linux (3 to 5 weeks)
 
-### Phase 5: `legion build`, then `legion local` (4 to 6 weeks)
+Both reuse `legion-crun`, the Linux pod network, and OpenZFS layers built in
+phases 1–3:
 
-Both reuse what phases 2 and 3 build: the crun runtime, the Linux pod
-network and OpenZFS layers. Build comes first, as it is what a mixed
-cluster gains most from: one tool, with the same signed provenance, for
-FreeBSD and Linux images.
+- **`legion build`**: Replace jail execution in `legion-build` with short-lived
+  `crun` containers on each step's ZFS clone rootfs, using cgroups v2 limits
+  and Linux pod networking, capturing each layer as a ZFS diff. Containerfile
+  parsing, caching, build records, signing, and attestation stay intact.
+- **`legion local`**: Replace the jail runtime and FreeBSD networking in
+  `legion-local` with `legion-crun`, the Linux pod network, and phase 1's
+  `doctor` checks.
 
-- **`legion build` on Linux** (2 to 3 weeks). Each `RUN` step runs in a
-  short-lived crun container on the step's rootfs (a ZFS clone, as the
-  jail's is now), with the step's limits as cgroups and its network as a
-  pod's; the layer is the ZFS diff after it, as on FreeBSD. The
-  Containerfile parser, cache, records, signing and attestation are not
-  FreeBSD's and stay as they are. A build sent to the cluster goes to a
-  node of the image's OS: Linux images to a Linux builder, FreeBSD ones to
-  a FreeBSD one. Building in a VM (`vm.rs`, bhyve) is not ported.
-- **`legion local` on Linux** (2 to 3 weeks). Its runtime and network
-  move onto the crun runtime and the Linux pod network; its doctor checks
-  are phase 2's; its state and the path from a local container to a
-  cluster Service stay as they are. On Linux it sits beside Docker and
-  Podman: its reason is the same commands on a Linux laptop as on
-  FreeBSD servers, not doing what they do.
+**Done when** multi-step Containerfile build tests (cache hits, signing,
+attestation) and `legion local` tests pass on Linux, including deploying a
+locally run container to a Linux cluster as a Service.
 
-**Done when** the build tests pass on a Linux node (a Containerfile of
-several steps, cached on a second build, signed and its attestation
-checked) and a build sent to a mixed cluster lands on a node of the right
-OS; and the `legion local` tests that are not about jails pass on Linux,
-a container run locally then deployed to the Linux lab as a Service.
+## Out of scope
 
-## Not in this plan
-
-- bhyve tasks on Linux (KVM, Firecracker): only when a workload asks.
-- Building in a VM on Linux (`legion build`'s bhyve path).
-- A Kubernetes API or CRI: as ROADMAP.md says, not Legion's direction.
-- Storage without ZFS (LVM, btrfs, plain directories): a backend of its
-  own, decided once a user asks for one.
-- Changing the FreeBSD node to suit Linux, beyond the seam of phase 1.
+- **VM pods** (`bhyve`, KVM, Firecracker): removed rather than ported; only
+  reconsidered if a concrete workload demands VMs later.
+- **FreeBSD host support in `legionlx`**: maintained in upstream
+  `grepjava/legion`, not duplicated here.
+- **Kubernetes API or CRI**: not Legion's direction.
+- **Non-ZFS storage backends** (overlayfs, LVM, btrfs, plain directories):
+  OpenZFS is required first; alternate backends are a separate future project.
 
 ## Effort
 
-About 3 to 4 months to the end of phase 4, most of it phases 2 and 3; a
-Linux worker that runs Services (phase 2) in about 6 to 8 weeks from the
-start; phase 5 another 4 to 6 weeks, about 4 to 5 months in all. The estimates assume the lab gains Linux VMs early (Debian 13 and
-Ubuntu 24.04, amd64 first, arm64 after) and that the spike finds no
-surprise in the manager.
+Roughly 3 to 4 months to the end of phase 4 (dropping the FreeBSD dual-OS seam
+saves several weeks early on), and another 3 to 5 weeks for phase 5 (`legion
+build` and `legion local`).
 
-## Decisions to make before phase 2
+## Decisions to confirm before phase 1
 
-1. **Distributions** supported at first: Debian 13 and Ubuntu 24.04 LTS
-   are proposed; Fedora or RHEL 10 if users ask.
-2. **OpenZFS required** at first, or a simpler storage backend from the
-   start (which delays phase 2).
-3. **crun's oldest version** taken, and whether a package ships its own
-   build of crun or names the distribution's.
-4. **Linux-only clusters** supported, or always a FreeBSD manager.
+1. **Initial target distributions**: Debian 13 and Ubuntu 24.04 LTS first;
+   Fedora / RHEL 10 next.
+2. **Minimum `crun` version**: oldest version supported, and whether packages
+   rely on the distro's `crun` package or bundle a build.
+3. **API compatibility for removed bhyve fields**: hard-remove VM/bhyve fields
+   from `legion-api` / proto, or keep proto field numbers reserved so wire
+   decoding with upstream FreeBSD Legion remains lossless.

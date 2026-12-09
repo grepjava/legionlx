@@ -7593,54 +7593,6 @@ async fn a_manager_stops_with_streams_and_quiet_connections_open() {
     first.stop().await;
 }
 
-/// A VM's bhyve runs on the host, outside any jail: a Service with a VM
-/// container is refused unless its namespace allows `vm`, which only the
-/// cluster admin sets; allowed, it is taken.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_vm_pod_needs_its_namespace_to_allow_it() {
-    let ca = Ca::generate().unwrap();
-    let m = Running::start_with(Some(&ca)).await;
-    m.cluster().await.init(InitRequest {}).await.unwrap();
-    let admin = m.objects().await;
-    let guest = object(
-        "Service",
-        "shop",
-        "guest",
-        serde_json::json!({
-            "replicas": 1,
-            "pod": { "containers": [{
-                "name": "guest", "image": "guest:1", "vm": { "cpus": 1, "memory": "256Mi" },
-            }] },
-        }),
-    );
-    eventually(|| {
-        let mut c = admin.clone();
-        async move {
-            c.apply(object("Namespace", "", "shop", serde_json::json!({})))
-                .await
-        }
-    })
-    .await;
-    let err = admin.clone().apply(guest.clone()).await.unwrap_err();
-    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
-    assert!(
-        err.message().contains("virtual machines (vm"),
-        "{}",
-        err.message()
-    );
-    admin
-        .clone()
-        .apply(object(
-            "Namespace",
-            "",
-            "shop",
-            serde_json::json!({ "security": { "allow": ["vm"] } }),
-        ))
-        .await
-        .unwrap();
-    admin.clone().apply(guest).await.unwrap();
-}
-
 /// Found by an audit: inspecting a registry's image needed no rights, so
 /// anyone with a certificate had the manager reach any registry named and
 /// learned what a namespace's ImagePolicy makes of it. It takes reading the

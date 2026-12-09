@@ -586,19 +586,6 @@ impl<R: Runner> Sys for Shell<R> {
         }
     }
 
-    fn tap_create(&self) -> Result<String> {
-        let a = args(["tap", "create"]);
-        let out = self.run("ifconfig", &a)?;
-        let name = out.trim();
-        if !name.starts_with("tap") {
-            return Err(Error::Parse {
-                command: describe("ifconfig", &a),
-                message: format!("expected a tap's name, got {name:?}"),
-            });
-        }
-        Ok(name.to_owned())
-    }
-
     fn interface_destroy(&self, name: &str) -> Result<()> {
         self.run("ifconfig", &args([name, "destroy"])).map(drop)
     }
@@ -1430,20 +1417,6 @@ impl<R: Runner> Sys for Shell<R> {
             Ok(out) if out.success => Ok(out.stdout),
             Ok(out) => Err(failed(program, &a, &out)),
         }
-    }
-
-    fn makefs_iso(&self, iso: &std::path::Path, dir: &std::path::Path, label: &str) -> Result<()> {
-        let a = vec![
-            "-t".to_owned(),
-            "cd9660".to_owned(),
-            "-o".to_owned(),
-            "rockridge".to_owned(),
-            "-o".to_owned(),
-            format!("label={label}"),
-            iso.to_string_lossy().into_owned(),
-            dir.to_string_lossy().into_owned(),
-        ];
-        self.run("makefs", &a).map(drop)
     }
 
     fn unmount(&self, path: &str) -> Result<()> {

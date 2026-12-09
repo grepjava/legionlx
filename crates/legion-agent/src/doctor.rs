@@ -45,8 +45,6 @@ pub fn examine(sys: &dyn Sys, zfs_root: Option<&str>) -> Vec<Entry> {
     found.push(entry(Advised, check::racct(sys)));
     found.push(entry(Advised, check::forwarding(sys)));
     found.push(entry(Advised, check::bridge_filtering(sys)));
-    // Only for `--linux`.
-    found.extend(check::linux_abi(sys).into_iter().map(|f| entry(Advised, f)));
     found
 }
 
@@ -156,7 +154,6 @@ mod tests {
         assert_eq!(lacks(&examine(&sys, Some("tank/legion"))), []);
 
         sys.set_main_rules("");
-        sys.remove_module("linux64");
         sys.sysctl_set("net.inet.ip.forwarding", "0").unwrap();
         let lacks = lacks(&examine(&sys, Some("tank/legion")));
         let said: Vec<_> = lacks
@@ -168,7 +165,6 @@ mod tests {
             [
                 ("pf.anchors", "required", "unmet"),
                 ("forwarding", "advised", "unmet"),
-                ("module.linux64", "advised", "unsupported"),
             ]
         );
         assert!(lacks[0].remedy.is_some());

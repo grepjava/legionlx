@@ -319,17 +319,6 @@ impl Store {
         })
     }
 
-    /// Takes Linux images too, where the image offers no FreeBSD one: for
-    /// nodes that run them through the Linux ABI.
-    pub fn with_linux(mut self, linux: bool) -> Store {
-        self.oses = if linux {
-            vec!["freebsd", "linux"]
-        } else {
-            vec!["freebsd"]
-        };
-        self
-    }
-
     /// Keeps the compressed blobs of pulled images, and their layer
     /// descriptors, so they can be pushed and exported as they came.
     pub fn keep_blobs(mut self) -> Store {

@@ -310,12 +310,10 @@ mod tests {
         sys.sysctl_set("kern.racct.enable", "0").unwrap();
         sys.sysctl_set("net.inet.ip.forwarding", "0").unwrap();
         sys.sysctl_set("net.link.bridge.pfil_member", "0").unwrap();
-        sys.remove_module("linux64");
         let found = examine(&sys, Some("tank/legion"));
         assert!(ready(&found), "{}", text(&found));
         let out = text(&found);
         assert_eq!(out.matches("warn").count(), 3, "{out}");
-        assert_eq!(out.matches("unsupported").count(), 1, "{out}");
         assert!(out.contains("fix: set kern.racct.enable=1"), "{out}");
     }
 

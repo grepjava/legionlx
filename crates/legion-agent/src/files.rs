@@ -48,8 +48,6 @@ fn tmpfs_size(lengths: impl Iterator<Item = usize>) -> u64 {
 pub(crate) struct Files {
     env: BTreeMap<String, BTreeMap<String, String>>,
     mounts: BTreeMap<String, Vec<Mount>>,
-    /// Cloud-init `user-data` fetched from a `Secret` or `Config` for a VM pod.
-    vm_user_data: Option<Vec<u8>>,
     /// Initial workload identity state, if the pod enabled `spec.identity`.
     identity: Option<crate::identity::State>,
 }
@@ -63,11 +61,6 @@ impl Files {
         if let Some(mounts) = self.mounts.get(container) {
             spec.mounts.extend(mounts.iter().cloned());
         }
-    }
-
-    /// Cloud-init `user-data` bytes fetched from a `Secret` or `Config`, if any.
-    pub fn vm_user_data(&self) -> Option<&[u8]> {
-        self.vm_user_data.as_deref()
     }
 
     /// Takes the initial workload identity state prepared for this pod, if any.
@@ -182,19 +175,6 @@ pub(crate) async fn prepare<C: Control>(
     }
 
     let mut files = Files::default();
-    // VM pods never mount jail `/etc/resolv.conf`, `/etc/hosts`, or nullfs
-    // Secret/Config files; they only consume an optional `userDataSecret` or
-    // `userDataConfig` which `stage_vm_seed` writes inside a private tmpfs.
-    if let Some(vm) = pod.vm() {
-        if let Some(ci) = &vm.cloud_init {
-            if let Some(name) = &ci.user_data_secret {
-                files.vm_user_data = values.get(&(Kind::Secret, name.clone())).cloned();
-            } else if let Some(name) = &ci.user_data_config {
-                files.vm_user_data = values.get(&(Kind::Config, name.clone())).cloned();
-            }
-        }
-        return Ok(files);
-    }
     for c in pod.containers() {
         let mut env = BTreeMap::new();
         for e in &c.env {
@@ -347,117 +327,6 @@ fn write_file_mode(path: &Path, value: &[u8], _mode: u32) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
-/// Builds a NoCloud `cidata` seed ISO for a bhyve VM inside a private `0700`
-/// tmpfs at `<files dir>/<task uid>/vm-seed`, so `Secret` user-data never
-/// touches ZFS disk and `files::release` unmounts it automatically on teardown.
-pub(crate) async fn stage_vm_seed(
-    sys: &std::sync::Arc<dyn Sys>,
-    root: &Path,
-    a: &Assignment,
-    config: &legion_runtime::VmConfig,
-    cloud_init: Option<&legion_api::service::VmCloudInit>,
-    fetched_user_data: Option<&[u8]>,
-) -> Result<String, String> {
-    let meta = vm_meta_data(&a.uid, &config.hostname, cloud_init);
-    let user: Vec<u8> = match (
-        fetched_user_data,
-        cloud_init.and_then(|c| c.user_data.as_deref()),
-    ) {
-        (Some(bytes), _) => bytes.to_vec(),
-        (None, Some(text)) => text.as_bytes().to_vec(),
-        (None, None) => b"#cloud-config\n".to_vec(),
-    };
-    let net = vm_network_config(config);
-
-    let mount_dir = task_dir(root, &a.uid).join("vm-seed");
-    let content_bytes = (meta.len() + user.len() + net.len()) as u64;
-    // Staging files + ISO9660 output both live in tmpfs briefly before `seed/`
-    // is removed; 2x content + 4 MiB covers small seeds and ISO overhead.
-    let size = content_bytes.saturating_mul(2) + (4 << 20);
-
-    crate::task::blocking(sys, move |sys| -> Result<String, String> {
-        let mount_path = mount_dir
-            .to_str()
-            .ok_or("the VM seed directory is not UTF-8")?
-            .to_owned();
-        std::fs::create_dir_all(&mount_dir).map_err(|e| format!("creating {mount_path}: {e}"))?;
-        let mounted = sys.mounts(&mount_path).map_err(|e| e.to_string())?;
-        if !mounted.iter().any(|m| m == &mount_path) {
-            sys.mount_tmpfs(&mount_path, Some(size), 0o700)
-                .map_err(|e| format!("mounting the VM seed tmpfs: {e}"))?;
-        }
-        let seed_dir = mount_dir.join("seed");
-        std::fs::create_dir_all(&seed_dir)
-            .map_err(|e| format!("creating {}: {e}", seed_dir.display()))?;
-        write_file_mode(&seed_dir.join("meta-data"), meta.as_bytes(), 0o600)
-            .map_err(|e| format!("writing meta-data: {e}"))?;
-        write_file_mode(&seed_dir.join("user-data"), &user, 0o600)
-            .map_err(|e| format!("writing user-data: {e}"))?;
-        write_file_mode(&seed_dir.join("network-config"), net.as_bytes(), 0o600)
-            .map_err(|e| format!("writing network-config: {e}"))?;
-
-        let iso_path = mount_dir.join("seed.iso");
-        let iso_str = iso_path
-            .to_str()
-            .ok_or("the VM seed ISO path is not UTF-8")?
-            .to_owned();
-        sys.makefs_iso(&iso_path, &seed_dir, "cidata")
-            .map_err(|e| format!("building cloud-init seed ISO: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&iso_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("setting permissions on {iso_str}: {e}"))?;
-        }
-        let _ = std::fs::remove_dir_all(&seed_dir);
-        Ok(iso_str)
-    })
-    .await
-}
-
-fn vm_meta_data(
-    instance_id: &str,
-    hostname: &str,
-    cloud_init: Option<&legion_api::service::VmCloudInit>,
-) -> String {
-    let mut out = format!("instance-id: {instance_id}\nlocal-hostname: {hostname}\n");
-    if let Some(ci) = cloud_init {
-        if !ci.ssh_authorized_keys.is_empty() {
-            out.push_str("public-keys:\n");
-            for key in &ci.ssh_authorized_keys {
-                let quoted = serde_json::to_string(key).expect("string serialises");
-                out.push_str(&format!("  - {quoted}\n"));
-            }
-        }
-        if let Some(extra) = &ci.meta_data
-            && !extra.is_empty()
-        {
-            out.push_str(extra);
-            if !extra.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-    }
-    out
-}
-
-fn vm_network_config(config: &legion_runtime::VmConfig) -> String {
-    let mut out = String::from("version: 2\nethernets:\n  pod:\n    match: { name: \"*\" }\n");
-    match &config.ip6 {
-        Some(ip6) => out.push_str(&format!("    addresses: [{}, {ip6}/64]\n", config.ip)),
-        None => out.push_str(&format!("    addresses: [{}]\n", config.ip)),
-    }
-    out.push_str(&format!("    gateway4: {}\n", config.gateway));
-    if let Some(gw6) = &config.gateway6 {
-        out.push_str(&format!("    gateway6: {gw6}\n"));
-    }
-    out.push_str(&format!(
-        "    mtu: {}\n    nameservers: {{ addresses: [{}] }}\n",
-        config.mtu, config.dns
-    ));
-    out
-}
-
 /// What the agent keeps of a container's restarts, to go on with after it
 /// restarts itself: a pod's containers are counted each on its own.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -580,94 +449,4 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn vm_seed_iso_is_staged_in_tmpfs_and_cleaned_up_on_release() {
-        use legion_api::service::VmCloudInit;
-        use legion_api::task::{TaskSpec, TaskStatus};
-        use legion_api::{Kind, ObjectKey};
-        use legion_runtime::VmConfig;
-        use legion_sys::Sys;
-        use std::sync::Arc;
-
-        let dir = tempfile::tempdir().unwrap();
-        let sys: Arc<dyn Sys> = Arc::new(legion_sys::FakeSys::new());
-        let a = crate::control::Assignment {
-            key: ObjectKey::new(Kind::Task, "shop", "vm-0"),
-            uid: "task-uid-42".into(),
-            spec: serde_json::from_value::<TaskSpec>(serde_json::json!({
-                "node": "n1",
-                "service": "vm",
-                "serviceUid": "svc-1",
-                "serviceGeneration": 1,
-                "slot": 0,
-                "stateful": true,
-                "pod": { "containers": [] }
-            }))
-            .unwrap(),
-            status: TaskStatus::default(),
-            labels: Default::default(),
-        };
-        let cfg = VmConfig {
-            cpus: 2,
-            memory: 1 << 30,
-            uefi: true,
-            tap: "tap0".into(),
-            ip: "10.200.0.10/24".into(),
-            gateway: "10.200.0.1".into(),
-            ip6: Some("fd00:10:200::a".into()),
-            gateway6: Some("fd00:10:200::1".into()),
-            mtu: 1500,
-            dns: "10.200.0.1".into(),
-            hostname: "vm-0".into(),
-            disks: Vec::new(),
-            seed_iso: None,
-        };
-        let ci = VmCloudInit {
-            user_data: None,
-            user_data_secret: Some("vm-init".into()),
-            user_data_config: None,
-            meta_data: Some("region: lab-1".into()),
-            ssh_authorized_keys: vec!["ssh-ed25519 AAAA test@host".into()],
-        };
-        let iso = super::stage_vm_seed(
-            &sys,
-            dir.path(),
-            &a,
-            &cfg,
-            Some(&ci),
-            Some(b"#cloud-config\npackages: [vim]\n"),
-        )
-        .await
-        .unwrap();
-
-        let mount_path = super::task_dir(dir.path(), &a.uid).join("vm-seed");
-        let mounts = sys.mounts(mount_path.to_str().unwrap()).unwrap();
-        assert!(mounts.contains(&mount_path.to_str().unwrap().to_owned()));
-        assert!(!mount_path.join("seed").exists());
-
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&iso).unwrap()).unwrap();
-        assert_eq!(manifest["label"], "cidata");
-        let meta = manifest["files"]["meta-data"].as_str().unwrap();
-        assert!(meta.contains("instance-id: task-uid-42"), "{meta}");
-        assert!(meta.contains("local-hostname: vm-0"), "{meta}");
-        assert!(meta.contains("public-keys:"), "{meta}");
-        assert!(meta.contains("ssh-ed25519 AAAA test@host"), "{meta}");
-        assert!(meta.contains("region: lab-1"), "{meta}");
-        assert_eq!(
-            manifest["files"]["user-data"].as_str().unwrap(),
-            "#cloud-config\npackages: [vim]\n"
-        );
-        let net = manifest["files"]["network-config"].as_str().unwrap();
-        assert!(
-            net.contains("addresses: [10.200.0.10/24, fd00:10:200::a/64]"),
-            "{net}"
-        );
-        assert!(net.contains("gateway4: 10.200.0.1"), "{net}");
-        assert!(net.contains("gateway6: fd00:10:200::1"), "{net}");
-
-        super::release(sys.as_ref(), dir.path(), &a.uid).unwrap();
-        assert!(!super::task_dir(dir.path(), &a.uid).exists());
-        assert!(sys.mounts(mount_path.to_str().unwrap()).unwrap().is_empty());
-    }
 }

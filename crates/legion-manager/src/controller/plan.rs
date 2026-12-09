@@ -1849,9 +1849,6 @@ fn new_task(
 /// The protocol from which an agent pauses a task ([`TaskSpec::paused`]).
 const PAUSES: u32 = 3;
 
-/// The oldest agent protocol that supports VM persistent ZFS block volumes
-/// (`vm.disks`) and cloud-init (`vm.cloudInit`).
-const VM_VOLUMES: u32 = 5;
 /// The oldest agent protocol that supports `local://` built-in cluster registry images.
 const CLUSTER_REGISTRY: u32 = 7;
 /// The oldest agent protocol that supports workload identities (`pod.identity`, DESIGN.md §6.11).
@@ -2023,13 +2020,6 @@ fn eligible(
     }
     if s.spec.replication.is_some() && !replication::reads(n) {
         return Err("its agent is too old to replicate a database (protocol 4)");
-    }
-    if s.spec.pod.uses_vm_volumes()
-        && legion_api::protocol::Protocol::said(n.status.protocol.speaks, n.status.protocol.oldest)
-            .speaks
-            < VM_VOLUMES
-    {
-        return Err("its agent is too old for VM disks or cloud-init (protocol 5)");
     }
     if s.spec.pod.uses_cluster_registry()
         && legion_api::protocol::Protocol::said(n.status.protocol.speaks, n.status.protocol.oldest)

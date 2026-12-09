@@ -174,11 +174,6 @@ impl FakeSys {
         sys.state()
             .sysctls
             .insert("kern.racct.enable".into(), "1".into());
-        // No fallback ELF brand, as FreeBSD leaves it.
-        sys.state().sysctls.insert(
-            crate::check::FALLBACK_BRAND.into(),
-            crate::check::NO_BRAND.into(),
-        );
         sys
     }
 
@@ -883,22 +878,6 @@ impl Sys for FakeSys {
             );
         }
         Ok(pair)
-    }
-
-    fn tap_create(&self) -> Result<String> {
-        let mut s = self.state();
-        let n = s.next_epair;
-        s.next_epair += 1;
-        let name = format!("tap{n}");
-        let ether = Some(s.new_ether());
-        s.interfaces.insert(
-            name.clone(),
-            FakeInterface {
-                ether,
-                ..Default::default()
-            },
-        );
-        Ok(name)
     }
 
     fn interface_destroy(&self, name: &str) -> Result<()> {
@@ -2225,29 +2204,6 @@ impl Sys for FakeSys {
             }
             _ => Err(fail(program, "usage: mount|unmount DIR")),
         }
-    }
-
-    fn makefs_iso(&self, iso: &std::path::Path, dir: &std::path::Path, label: &str) -> Result<()> {
-        let mut files = BTreeMap::new();
-        for entry in std::fs::read_dir(dir).map_err(|e| fail("makefs", e.to_string()))? {
-            let entry = entry.map_err(|e| fail("makefs", e.to_string()))?;
-            let path = entry.path();
-            if path.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let data =
-                    std::fs::read_to_string(&path).map_err(|e| fail("makefs", e.to_string()))?;
-                files.insert(name, data);
-            }
-        }
-        let manifest = serde_json::json!({ "label": label, "files": files });
-        let bytes = serde_json::to_vec(&manifest).map_err(|e| fail("makefs", e.to_string()))?;
-        std::fs::write(iso, bytes).map_err(|e| fail("makefs", e.to_string()))?;
-        self.state().ran.push(format!(
-            "makefs -t cd9660 -o rockridge -o label={label} {} {}",
-            iso.display(),
-            dir.display()
-        ));
-        Ok(())
     }
 
     fn unmount(&self, path: &str) -> Result<()> {

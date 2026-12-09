@@ -39,8 +39,6 @@ pub struct Options {
     /// Where load balancer addresses are held; the default route's
     /// interface if unset.
     pub load_balancer_interface: Option<String>,
-    /// Run Linux images too, through the Linux ABI.
-    pub linux: bool,
     /// Behind a NAT no other node gets through: traffic to other such
     /// nodes goes through a relay.
     pub mesh_nat: bool,
@@ -663,13 +661,12 @@ struct Running {
 async fn start_agent(
     opts: &Options,
     node: &str,
-    mut status: NodeStatus,
+    status: NodeStatus,
     control: GrpcControl,
     credentials: Arc<legion_manager::Credentials>,
     wireguard: WireGuardKey,
     stopped: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<Running> {
-    status.platform.linux = opts.linux;
     let mut config = AgentConfig::new(node, opts.run_dir.join("tasks"));
     config.logs_dir = Some(opts.data_dir.join("logs"));
     if let Some(image) = &opts.infra_image {
@@ -805,21 +802,13 @@ fn jail_runtime(
     let Some(zfs) = opts.zfs_root.as_deref() else {
         bail!("the agent keeps images and containers in ZFS: pass --zfs-root");
     };
-    let mut images = image_store(
+    let images = image_store(
         sys.clone(),
         &opts.data_dir,
         zfs,
         &opts.insecure_registries,
         cluster_registry,
     )?;
-    if opts.linux {
-        let note = legion_jail::enable_linux(sys.as_ref())
-            .context("readying the host for Linux images")?;
-        if let Some(note) = note {
-            tracing::warn!("{note}");
-        }
-        images = images.with_linux(true);
-    }
     let exe = std::env::current_exe().context("finding this binary, for the supervisor")?;
     legion_jail::JailRuntime::new(
         sys.clone(),
@@ -906,7 +895,7 @@ fn status(hostname: String, advertise: &str) -> NodeStatus {
         platform: Platform {
             os: std::env::consts::OS.to_owned(),
             arch: legion_image::oci::arch().to_owned(),
-            // Set by the agent's start.
+            // Legacy FreeBSD Linuxulator compatibility flag; always false on Linux.
             linux: false,
             no_limits: false,
         },
@@ -1333,7 +1322,6 @@ mod tests {
             stop_timeout: 10,
             linux: false,
             cpuset: None,
-            vm: None,
         };
         legion_jail::state::write(&j1, legion_jail::state::RECORD, &make("p1", "freebsd")).unwrap();
         legion_jail::state::write(&j2, legion_jail::state::RECORD, &make("p2", "other")).unwrap();

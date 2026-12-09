@@ -1,6 +1,6 @@
 # Legion
 
-> **Linux port (`legionlx`)**: This repository is the Linux port of **Legion** (forked from [`grepjava/legion`](https://github.com/grepjava/legion) at `2c08345a`). The product name, CLI (`legion`), API, and web console remain **Legion**; see [LINUX-PORT-ROADMAP.MD](LINUX-PORT-ROADMAP.MD) for the Linux porting plan.
+> **Linux port (`legionlx`)**: This repository is the **Linux-only** port of **Legion** (forked from [`grepjava/legion`](https://github.com/grepjava/legion) at `2c08345a`), replacing FreeBSD jails/pf/rctl with **crun**, **nftables**, and **cgroups v2** on OpenZFS, and removing **bhyve**. The product name, CLI (`legion`), API, and web console remain **Legion**; see [LINUX-PORT-ROADMAP.MD](LINUX-PORT-ROADMAP.MD) for the porting plan.
 
 ![Legion of BSD Daemons](docs/hero2.jpg)
 

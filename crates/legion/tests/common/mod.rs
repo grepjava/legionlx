@@ -711,12 +711,7 @@ done
 pub fn clean(data: &str, run: &str) -> String {
     let pf = PF_TIDY;
     format!(
-        "# A VM pod's supervisor and bhyve run on the host, not in its jail:
-         # the VMs go first, then the supervisors of this data directory.
-         for v in /dev/vmm/legion-*; do
-             [ -e \"$v\" ] && bhyvectl --vm=$(basename $v) --destroy
-         done
-         pkill -f 'jail-shim [s]upervise {data}/' 2>/dev/null
+        "pkill -f 'jail-shim [s]upervise {data}/' 2>/dev/null
          for r in {data}/jails/*/record.json; do
              [ -f \"$r\" ] || continue
              id=$(basename $(dirname \"$r\"))

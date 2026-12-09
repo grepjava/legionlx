@@ -410,7 +410,6 @@ async fn image_pulls_and_loads_by_size() {
         Client::new().unwrap(),
     )
     .unwrap()
-    .with_linux(true)
     .keep_blobs();
     let secs = |d: Duration| format!("{:.1} s", d.as_secs_f64());
     println!("| Image | Layers | Archive | Pull | Load | Load, layers there |");

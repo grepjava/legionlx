@@ -392,7 +392,7 @@ mod imp {
             // SAFETY: the child is ours and not yet reaped; the jail is
             // the one it was started in.
             unsafe {
-                libc::kill(if rec.vm.is_some() { -pid } else { pid }, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
                 let mut status = 0;
                 libc::waitpid(pid, &mut status, 0);
                 libc::jail_remove(jid);
@@ -425,10 +425,9 @@ mod imp {
                         // SAFETY: the child is ours and not yet reaped.
                         unsafe { libc::kill(pid, rec.stop_signal) };
                     }
-                    // SAFETY: the child is ours and not yet reaped; a VM runs
-                    // in its own process group so -pid kills both sh and bhyve.
+                    // SAFETY: the child is ours and not yet reaped.
                     super::FenceStep::Kill => unsafe {
-                        libc::kill(if rec.vm.is_some() { -pid } else { pid }, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
                     },
                     super::FenceStep::Nothing => {}
                 }
@@ -556,15 +555,9 @@ mod imp {
                 libc::signal(s, libc::SIG_DFL);
             }
         }
-        // A VM's command runs on the host (`crate::vm`); any other's in
-        // its jail.
-        let prepared = if rec.vm.is_some() {
-            None
-        } else {
-            match enter(rec, jid, false) {
-                Ok(p) => Some(p),
-                Err(e) => fail(e),
-            }
+        let prepared = match enter(rec, jid, false) {
+            Ok(p) => p,
+            Err(e) => fail(e),
         };
         // SAFETY: the command's stdio: its input if it was given one, else
         // none, and output to the pipes.
@@ -585,33 +578,8 @@ mod imp {
             libc::dup2(stdout, 1);
             libc::dup2(stderr, 2);
         }
-        match prepared {
-            Some(p) => p.exec(),
-            None => exec_host(rec),
-        }
+        prepared.exec();
         fail(format!("{}: {}", rec.argv[0], errno()))
-    }
-
-    /// Becomes the record's command on the host, with its environment;
-    /// returns only if that fails.
-    fn exec_host(rec: &Record) {
-        // Own process group so fencing and forced stops kill both /bin/sh and
-        // its child bhyve process together, closing any /dev/zvol/* devices.
-        // SAFETY: in the freshly forked child before execve.
-        unsafe { libc::setpgid(0, 0) };
-        let cstrings = |v: &[String]| -> Option<Vec<CString>> {
-            v.iter().map(|s| CString::new(s.as_bytes()).ok()).collect()
-        };
-        let (Some(argv), Some(env)) = (cstrings(&rec.argv), cstrings(&rec.env)) else {
-            return;
-        };
-        let mut argp: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
-        argp.push(std::ptr::null());
-        let mut envp: Vec<*const libc::c_char> = env.iter().map(|e| e.as_ptr()).collect();
-        envp.push(std::ptr::null());
-        // SAFETY: argv and envp are null-terminated arrays of C strings that
-        // live until the call, which replaces this process or returns.
-        unsafe { libc::execve(argp[0], argp.as_ptr(), envp.as_ptr()) };
     }
 
     pub fn exec(dir: &Path, jid: i32, tty: super::Terminal, argv: &[String]) -> i32 {

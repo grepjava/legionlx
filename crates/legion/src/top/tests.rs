@@ -2369,24 +2369,6 @@ fn tui_surfaces_zvol_mode_h2c_dns01_vm_seeding_sort_indicator_and_non_fkey_nav()
             object(
                 Kind::Service,
                 "shop",
-                "linux-vm",
-                4,
-                serde_json::json!({
-                    "mode": "stateful",
-                    "replicas": 1,
-                    "pod": {
-                        "containers": [{
-                            "name": "linux-vm",
-                            "image": "linux-vm:1",
-                            "vm": { "cpus": 2, "memory": "512Mi", "boot": "uefi" }
-                        }]
-                    }
-                }),
-                serde_json::json!({"ready": 1, "desired": 1}),
-            ),
-            object(
-                Kind::Service,
-                "shop",
                 "pg",
                 5,
                 serde_json::json!({
@@ -2415,10 +2397,9 @@ fn tui_surfaces_zvol_mode_h2c_dns01_vm_seeding_sort_indicator_and_non_fkey_nav()
     v.key(&m, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(v.bar.is_none());
 
-    // Workloads tab shows VM tag and live ZFS seeding state, plus sort header indicator.
+    // Workloads tab shows live ZFS seeding state, plus sort header indicator.
     typed(&mut v, &m, "2");
     let s = screen_sized(&m, &v, 140, 30);
-    assert!(s.contains("stateful (vm)"), "{s}");
     assert!(s.contains("seeding (1)"), "{s}");
     typed(&mut v, &m, ">");
     let sorted = screen_sized(&m, &v, 140, 30);

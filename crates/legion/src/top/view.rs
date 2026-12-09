@@ -2498,15 +2498,8 @@ fn workload_rows(model: &Model, view: &View) -> Vec<TableRow> {
         } else {
             String::new()
         };
-        let is_vm = s.spec["pod"]["containers"]
-            .as_array()
-            .is_some_and(|cs| cs.iter().any(|c| c.get("vm").is_some()));
         let mode = s.spec["mode"].as_str().unwrap_or("replicated");
-        let kind_cell = if is_vm {
-            format!("{mode} (vm)")
-        } else {
-            mode.to_owned()
-        };
+        let kind_cell = mode.to_owned();
         let short = st.ready < st.desired;
         let tasks = colored(
             format!("{}/{}", st.ready, st.desired),
