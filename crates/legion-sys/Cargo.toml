@@ -1,20 +1,17 @@
 [package]
 name = "legion-sys"
-description = "FreeBSD system operations for Legion: jails, interfaces, routes, rctl, pf and ZFS"
+description = "Linux system operations for Legion: netns, ip, WireGuard, cgroups v2, nftables and ZFS"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[target.'cfg(target_os = "freebsd")'.dependencies]
-libc.workspace = true
-
-[target.'cfg(target_os = "freebsd")'.dev-dependencies]
-libc.workspace = true
-
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

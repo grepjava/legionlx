@@ -15,9 +15,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::{
-    Carp, CarpState, Dataset, DatasetSpace, Destination, Epair, Error, IfConfig, Ipv6Net,
-    IscsiSession, Jail, JailMemory, KldState, PfConn, PfState, PoolIo, RctlRule, Result, Sys,
-    WgPeer,
+    Carp, CarpState, CgroupLimits, CgroupUsage, Dataset, DatasetSpace, Destination, Epair, Error,
+    IfConfig, Ipv6Net, IscsiSession, Jail, JailMemory, KldState, PfConn, PfState, PoolIo,
+    RctlRule, Result, Sys, WgPeer,
 };
 
 #[derive(Debug, Default)]
@@ -141,6 +141,22 @@ struct State {
     /// What jails' processes use, as set.
     memory: BTreeMap<String, JailMemory>,
     kills: Vec<u32>,
+    /// Named Linux network namespaces.
+    netns: BTreeSet<String>,
+    /// Unified cgroups v2 controllers advertised by the fake host.
+    cgroup_controllers: Vec<String>,
+    /// Cgroup v2 limits set per cgroup path.
+    cgroup_limits: BTreeMap<String, CgroupLimits>,
+    /// Cgroup v2 usage counters per cgroup path.
+    cgroup_usage: BTreeMap<String, CgroupUsage>,
+    /// nftables scripts applied via `nft_apply`.
+    nft_scripts: Vec<String>,
+    /// nftables tables by `(family, table)`.
+    nft_tables: BTreeMap<(String, String), String>,
+    /// nftables sets by `(family, table, set)`.
+    nft_sets: BTreeMap<(String, String, String), Vec<String>>,
+    /// Extra mocked program stdout by exact program name (e.g. `crun`, `nft`).
+    program_outputs: BTreeMap<String, String>,
 }
 
 impl State {
@@ -168,13 +184,70 @@ fn fail(command: &str, message: impl Into<String>) -> Error {
 }
 
 impl FakeSys {
-    /// A host as Legion wants it: racct on, so rctl limits hold.
+    /// A host as Legion wants it: cgroups v2 controllers active, IPv4
+    /// forwarding on, and `crun` / `nft` present.
     pub fn new() -> Self {
         let sys = Self::default();
-        sys.state()
-            .sysctls
-            .insert("kern.racct.enable".into(), "1".into());
+        {
+            let mut s = sys.state();
+            s.sysctls.insert("kern.racct.enable".into(), "1".into());
+            s.sysctls.insert("net.ipv4.ip_forward".into(), "1".into());
+            s.sysctls
+                .insert("net.bridge.bridge-nf-call-iptables".into(), "1".into());
+            s.cgroup_controllers = ["cpuset", "cpu", "io", "memory", "pids"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            s.program_outputs
+                .insert("crun".into(), "crun version 1.31
+".into());
+            s.program_outputs
+                .insert("nft".into(), "nftables v1.1.6
+".into());
+        }
         sys
+    }
+
+    pub fn set_cgroup_controllers(&self, ctrls: &[&str]) {
+        self.state().cgroup_controllers = ctrls.iter().map(|s| (*s).to_owned()).collect();
+    }
+
+    pub fn set_cgroup_usage(&self, cgroup: &str, usage: CgroupUsage) {
+        self.state().cgroup_usage.insert(cgroup.to_owned(), usage);
+    }
+
+    pub fn cgroup_limits(&self, cgroup: &str) -> Option<CgroupLimits> {
+        self.state().cgroup_limits.get(cgroup).cloned()
+    }
+
+    pub fn nft_scripts(&self) -> Vec<String> {
+        self.state().nft_scripts.clone()
+    }
+
+    pub fn nft_table(&self, family: &str, table: &str) -> Option<String> {
+        self.state()
+            .nft_tables
+            .get(&(family.to_owned(), table.to_owned()))
+            .cloned()
+    }
+
+    pub fn nft_set(&self, family: &str, table: &str, set: &str) -> Option<Vec<String>> {
+        self.state()
+            .nft_sets
+            .get(&(family.to_owned(), table.to_owned(), set.to_owned()))
+            .cloned()
+    }
+
+    pub fn set_program_output(&self, program: &str, stdout: Option<&str>) {
+        let mut s = self.state();
+        match stdout {
+            Some(out) => {
+                s.program_outputs.insert(program.to_owned(), out.to_owned());
+            }
+            None => {
+                s.program_outputs.remove(program);
+            }
+        }
     }
 
     /// Takes a whole stream of snapshot `name` (made from `since`, or `-`)
@@ -640,8 +713,8 @@ fn wg_mut<'a>(s: &'a mut State, name: &str) -> Result<&'a mut FakeWireGuard> {
 impl State {
     fn check_jail(&self, command: &str, jail: Option<&str>) -> Result<()> {
         match jail {
-            Some(j) if !self.jails.contains_key(j) => {
-                Err(fail(command, format!("jail \"{j}\" not found")))
+            Some(j) if !self.jails.contains_key(j) && !self.netns.contains(j) => {
+                Err(fail(command, format!("namespace \"{j}\" not found")))
             }
             _ => Ok(()),
         }
@@ -957,14 +1030,21 @@ impl Sys for FakeSys {
 
     fn interface_move(&self, name: &str, jail: &str) -> Result<()> {
         let mut s = self.state();
-        match s.jails.get(jail) {
-            None => return Err(fail("ifconfig vnet", format!("jail \"{jail}\" not found"))),
-            Some(j) if j.vnet != "new" => {
-                return Err(fail("ifconfig vnet", "Invalid argument"));
+        if !s.netns.contains(jail) {
+            match s.jails.get(jail) {
+                None => {
+                    return Err(fail(
+                        "ip link set netns",
+                        format!("namespace \"{jail}\" not found"),
+                    ));
+                }
+                Some(j) if j.vnet != "new" => {
+                    return Err(fail("ip link set netns", "Invalid argument"));
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
-        let i = s.interface_mut("ifconfig vnet", None, name)?;
+        let i = s.interface_mut("ip link set netns", None, name)?;
         i.jail = Some(jail.to_owned());
         i.config = IfConfig::default();
         Ok(())
@@ -972,8 +1052,8 @@ impl Sys for FakeSys {
 
     fn interface_configure(&self, jail: Option<&str>, name: &str, config: &IfConfig) -> Result<()> {
         let mut s = self.state();
-        s.check_jail("ifconfig", jail)?;
-        if name == "lo0" {
+        s.check_jail("ip addr", jail)?;
+        if name == "lo0" || name == "lo" {
             return Ok(());
         }
         let i = s.interface_mut("ifconfig", jail, name)?;
@@ -2190,6 +2270,12 @@ impl Sys for FakeSys {
             ("service", [_, _]) => return Ok(String::new()),
             _ => {}
         }
+        if let Some(out) = s.program_outputs.get(program).cloned() {
+            if s.failing.remove(&line) {
+                return Err(fail(program, "failed (fake)"));
+            }
+            return Ok(out);
+        }
         if !s.plugins.contains(program) {
             return Err(Error::NotFound(program.to_owned()));
         }
@@ -2229,7 +2315,6 @@ impl Sys for FakeSys {
     }
 
     fn mounts(&self, prefix: &str) -> Result<Vec<String>> {
-        // By path components, so tests on any platform see what FreeBSD does.
         let prefix = std::path::Path::new(prefix);
         Ok(self
             .state()
@@ -2238,6 +2323,140 @@ impl Sys for FakeSys {
             .filter(|p| std::path::Path::new(p).starts_with(prefix))
             .cloned()
             .collect())
+    }
+
+    fn netns_create(&self, name: &str) -> Result<()> {
+        self.state().netns.insert(name.to_owned());
+        Ok(())
+    }
+
+    fn netns_delete(&self, name: &str) -> Result<()> {
+        let mut s = self.state();
+        if !s.netns.remove(name) {
+            return Err(Error::NotFound(format!("netns {name}")));
+        }
+        let moved: Vec<String> = s
+            .interfaces
+            .iter()
+            .filter(|(_, i)| i.jail.as_deref() == Some(name))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in moved {
+            let peer = s.interfaces.remove(&n).and_then(|i| i.peer);
+            if let Some(p) = peer {
+                s.interfaces.remove(&p);
+                for iface in s.interfaces.values_mut() {
+                    iface.members.retain(|m| m != &p);
+                }
+            }
+        }
+        s.routes.remove(&Some(name.to_owned()));
+        s.interface_routes.remove(&Some(name.to_owned()));
+        Ok(())
+    }
+
+    fn netns_list(&self) -> Result<Vec<String>> {
+        Ok(self.state().netns.iter().cloned().collect())
+    }
+
+    fn veth_create(&self, host: &str, peer: &str) -> Result<()> {
+        let mut s = self.state();
+        if s.interfaces.contains_key(host) || s.interfaces.contains_key(peer) {
+            return Err(fail("ip link add veth", "File exists"));
+        }
+        for (me, other) in [(host, peer), (peer, host)] {
+            let ether = Some(s.new_ether());
+            s.interfaces.insert(
+                me.to_owned(),
+                FakeInterface {
+                    peer: Some(other.to_owned()),
+                    ether,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn cgroup_controllers(&self) -> Result<Vec<String>> {
+        Ok(self.state().cgroup_controllers.clone())
+    }
+
+    fn cgroup_usage(&self, cgroup: &str) -> Result<CgroupUsage> {
+        let s = self.state();
+        s.cgroup_usage
+            .get(cgroup)
+            .copied()
+            .ok_or_else(|| Error::NotFound(format!("cgroup {cgroup}")))
+    }
+
+    fn cgroup_set_limits(&self, cgroup: &str, limits: &CgroupLimits) -> Result<()> {
+        let mut s = self.state();
+        s.cgroup_limits.insert(cgroup.to_owned(), limits.clone());
+        s.cgroup_usage.entry(cgroup.to_owned()).or_default();
+        Ok(())
+    }
+
+    fn cgroup_remove(&self, cgroup: &str) -> Result<()> {
+        let mut s = self.state();
+        s.cgroup_limits.remove(cgroup);
+        s.cgroup_usage.remove(cgroup);
+        Ok(())
+    }
+
+    fn nft_apply(&self, script: &str) -> Result<()> {
+        let mut s = self.state();
+        s.nft_scripts.push(script.to_owned());
+        for line in script.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            if words.first() == Some(&"table") && words.len() >= 3 {
+                s.nft_tables.insert(
+                    (words[1].to_owned(), words[2].trim_end_matches('{').to_owned()),
+                    script.to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn nft_list_table(&self, family: &str, table: &str) -> Result<String> {
+        Ok(self
+            .state()
+            .nft_tables
+            .get(&(family.to_owned(), table.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn nft_delete_table(&self, family: &str, table: &str) -> Result<()> {
+        let mut s = self.state();
+        s.nft_tables.remove(&(family.to_owned(), table.to_owned()));
+        s.nft_sets
+            .retain(|(f, t, _), _| !(f == family && t == table));
+        Ok(())
+    }
+
+    fn nft_replace_set(
+        &self,
+        family: &str,
+        table: &str,
+        set: &str,
+        elements: &[String],
+    ) -> Result<()> {
+        self.state().nft_sets.insert(
+            (family.to_owned(), table.to_owned(), set.to_owned()),
+            elements.to_vec(),
+        );
+        Ok(())
+    }
+
+    fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()> {
+        let mut s = self.state();
+        s.mounts.insert(target.to_owned(), None);
+        let ro = if read_only { "ro" } else { "rw" };
+        s.sources
+            .insert(target.to_owned(), format!("bind {ro} {source}"));
+        Ok(())
     }
 }
 

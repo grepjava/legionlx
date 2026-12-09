@@ -15,6 +15,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+pub mod cgroup;
 pub mod check;
 mod fake;
 pub mod live;
@@ -22,6 +23,7 @@ mod memory;
 pub mod pffix;
 mod shell;
 
+pub use cgroup::{CgroupLimits, CgroupUsage};
 pub use fake::{FakeSys, FakeWireGuard};
 pub use memory::JailMemory;
 pub use shell::{CommandOutput, Host, Runner, Shell};
@@ -395,6 +397,51 @@ pub trait Sys: Send + Sync {
     fn unmount(&self, path: &str) -> Result<()>;
     /// Mount points at or below `prefix`.
     fn mounts(&self, prefix: &str) -> Result<Vec<String>>;
+
+    // Linux host primitives: network namespaces, veth pairs, cgroups v2,
+    // nftables, and bind mounts.
+
+    /// Creates a named Linux network namespace (`/run/netns/<name>`).
+    /// Idempotent if it already exists.
+    fn netns_create(&self, name: &str) -> Result<()>;
+    /// Deletes a named Linux network namespace. Missing is [`Error::NotFound`].
+    fn netns_delete(&self, name: &str) -> Result<()>;
+    /// Lists named Linux network namespaces.
+    fn netns_list(&self) -> Result<Vec<String>>;
+    /// Creates a Linux `veth` pair (`host` and `peer`) in the host network
+    /// namespace.
+    fn veth_create(&self, host: &str, peer: &str) -> Result<()>;
+
+    /// Unified cgroups v2 controllers enabled at the cgroup root; empty if
+    /// cgroups v2 is not mounted.
+    fn cgroup_controllers(&self) -> Result<Vec<String>>;
+    /// Reads current memory, CPU, PID, and OOM counters for a cgroup v2 path.
+    fn cgroup_usage(&self, cgroup: &str) -> Result<CgroupUsage>;
+    /// Applies limits (`memory.max`, `cpu.max`, `pids.max`, `cpuset.cpus`) to
+    /// a cgroup v2 directory, creating it if needed.
+    fn cgroup_set_limits(&self, cgroup: &str, limits: &CgroupLimits) -> Result<()>;
+    /// Removes an empty cgroup v2 directory; missing is fine.
+    fn cgroup_remove(&self, cgroup: &str) -> Result<()>;
+
+    /// Atomically applies an nftables script (`nft -f -`).
+    fn nft_apply(&self, script: &str) -> Result<()>;
+    /// Lists an nftables table (`nft list table <family> <table>`); returns an
+    /// empty string if the table does not exist.
+    fn nft_list_table(&self, family: &str, table: &str) -> Result<String>;
+    /// Deletes an nftables table (`nft delete table <family> <table>`);
+    /// missing is fine.
+    fn nft_delete_table(&self, family: &str, table: &str) -> Result<()>;
+    /// Atomically replaces the contents of an nftables set.
+    fn nft_replace_set(
+        &self,
+        family: &str,
+        table: &str,
+        set: &str,
+        elements: &[String],
+    ) -> Result<()>;
+
+    /// Bind-mounts `source` (file or directory) at `target`.
+    fn mount_bind(&self, source: &str, target: &str, read_only: bool) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
