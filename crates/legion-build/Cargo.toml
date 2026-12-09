@@ -1,6 +1,6 @@
 [package]
 name = "legion-build"
-description = "FreeBSD OCI image builder, Containerfile parser, signing, and attestations"
+description = "Linux OCI image builder, Containerfile parser, signing, and attestations"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,8 +15,8 @@ flate2 = "1.1"
 futures.workspace = true
 getrandom.workspace = true
 legion-api.workspace = true
+legion-crun.workspace = true
 legion-image.workspace = true
-legion-jail.workspace = true
 legion-local.workspace = true
 legion-runtime.workspace = true
 legion-sys.workspace = true

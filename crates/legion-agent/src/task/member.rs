@@ -189,7 +189,6 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             let input = self.request(&told, "prepare", reclone);
             let ran = async {
                 rt.set_input(&id, &input).await.map_err(|e| e.to_string())?;
-                self.limit(c, infra, &id).await?;
                 rt.start(&id).await.map_err(|e| e.to_string())?;
                 Ok::<_, String>(())
             }

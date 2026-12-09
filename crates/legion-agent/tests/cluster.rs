@@ -22,7 +22,6 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 
-const INFRA: &str = "docker.io/freebsd/freebsd-runtime:15.1";
 const HEARTBEAT: Duration = Duration::from_millis(200);
 
 /// A table entry's IPv4 address (tables hold the IPv6 twins as well).
@@ -208,7 +207,6 @@ impl Cluster {
         sys.set_main_rules(&format!("{}\n", legion_net::lb::HOOKS.join("\n")));
         sys.zfs_create("tank/legion", &[]).unwrap();
         let rt = Arc::new(FakeRuntime::new(sys.clone()));
-        rt.add_image(INFRA);
         rt.add_image("web:1");
         let link = Link::to(&self.addr).await;
         self.nodes.push(Node {
@@ -234,7 +232,6 @@ impl Cluster {
         let mut config = AgentConfig::new(&node.name, dir.join("tasks"));
         config.drain = Duration::ZERO;
         config.zfs_root = Some("tank/legion".into());
-        config.infra_image = INFRA.into();
         config.resync = Duration::from_millis(100);
         config.usage_period = Duration::from_millis(100);
         config.wireguard = Some(WireGuardConfig {
@@ -2137,7 +2134,7 @@ impl Cluster {
     /// of a CPU from now on, as rctl would report.
     async fn load(&self, pcpu: u64) {
         use legion_agent::Runtime;
-        use legion_agent::pod::{LABEL_ROLE, LABEL_TASK, child_jail};
+        use legion_agent::pod::{LABEL_ROLE, LABEL_TASK, cgroup_path};
         for node in &self.nodes {
             let found = node.rt.list(&[]).await.unwrap();
             for c in &found {
@@ -2149,9 +2146,10 @@ impl Cluster {
                         && i.labels.get(LABEL_TASK) == c.labels.get(LABEL_TASK)
                 });
                 if let Some(infra) = infra {
-                    node.sys.set_usage(
-                        &child_jail(&infra.id, &c.id),
-                        &[("pcpu", pcpu), ("memoryuse", 1 << 20)],
+                    node.sys.set_cgroup_cpu_percent(
+                        &cgroup_path(&infra.id, &c.id),
+                        pcpu,
+                        1 << 20,
                     );
                 }
             }

@@ -139,7 +139,7 @@ async fn build_with(
         .unwrap();
     let mut config = ImageConfig {
         architecture: arch.to_owned(),
-        os: "freebsd".to_owned(),
+        os: "linux".to_owned(),
         ..Default::default()
     };
     config.config.cmd = vec!["/bin/app".to_owned()];

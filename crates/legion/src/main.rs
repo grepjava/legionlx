@@ -29,7 +29,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "legion",
     version,
-    about = "Container orchestration for FreeBSD"
+    about = "Container orchestration for Linux"
 )]
 struct Args {
     /// Named cluster context from `~/.config/legion/contexts.yaml`.
@@ -65,7 +65,7 @@ enum Command {
         #[arg(long)]
         pid: PathBuf,
     },
-    /// Run the node daemon: the manager, and on FreeBSD the agent.
+    /// Run the node daemon: the manager, and on Linux the agent.
     Daemon {
         #[arg(long, default_value = "/var/db/legion")]
         data_dir: PathBuf,
@@ -97,10 +97,12 @@ enum Command {
         /// Image for pod infra containers.
         #[arg(long)]
         infra_image: Option<String>,
-        /// ZFS dataset for volumes, e.g. `zroot/legion`; without it, tasks
-        /// using volumes are rejected.
+        /// ZFS dataset for images, containers and volumes, e.g. `zroot/legion`.
         #[arg(long)]
         zfs_root: Option<String>,
+        /// OCI container runtime executable (`crun` by default; `runc` is also compatible).
+        #[arg(long, default_value = "crun", env = "LEGION_OCI_RUNTIME")]
+        oci_runtime: PathBuf,
         /// A registry, `host[:port]`, reached over plain HTTP rather than
         /// HTTPS (repeatable): by managers resolving tags, and by this node
         /// pulling. For internal registries without TLS: anyone on the
@@ -351,27 +353,17 @@ enum Command {
         key_file: Option<PathBuf>,
     },
     /// Check whether this host can run Legion, and say how to fix what it
-    /// can't. Needs no daemon and changes nothing; run it as root, as pf's
-    /// rules can't be read otherwise. Exits nonzero if a requirement is
-    /// missing or could not be read. `--fix pf` puts pf right instead:
-    /// adds the lines calling Legion's anchors to /etc/pf.conf (keeping a
-    /// dated copy, checked by pfctl before it is loaded), sets
-    /// pf_enable=YES and loads it, after saying what it changes and asking.
+    /// can't. Needs no daemon and changes nothing; exits nonzero if a
+    /// requirement is missing or could not be read.
     Doctor {
         /// The dataset the daemon would use.
         #[arg(long)]
         zfs_root: Option<String>,
+        /// OCI container runtime executable to check (`crun` by default).
+        #[arg(long, default_value = "crun", env = "LEGION_OCI_RUNTIME")]
+        oci_runtime: String,
         #[arg(long)]
         json: bool,
-        /// Put this right on the host, rather than only check it.
-        #[arg(long, value_parser = ["pf"])]
-        fix: Option<String>,
-        /// With --fix: change it without asking.
-        #[arg(long, short)]
-        yes: bool,
-        /// With --fix pf: the file to change.
-        #[arg(long, default_value = "/etc/pf.conf")]
-        pf_conf: String,
     },
     /// The cluster's single points of failure (docs/HA.md): too few
     /// managers, one node running every task, services with one replica or
@@ -1512,10 +1504,10 @@ pub enum StackCommand {
     },
 }
 
-/// The jail runtime's supervisor (`legion jail-shim ...`, see
-/// `legion_jail::shim`): run before anything else starts, as it forks and
+/// The OCI container runtime's supervisor (`legion crun-shim ...`, see
+/// `legion_crun::shim`): run before anything else starts, as it forks and
 /// must be single-threaded.
-pub const JAIL_SHIM: &str = "jail-shim";
+pub const CRUN_SHIM: &str = "crun-shim";
 
 /// The program, and the arguments before each of its commands, a builder
 /// node builds images with: `program` if given, else this legion's `local`.
@@ -1532,8 +1524,8 @@ fn builder_command(program: Option<String>, args: Vec<String>) -> Vec<String> {
 
 fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().collect();
-    if argv.get(1).map(String::as_str) == Some(JAIL_SHIM) {
-        std::process::exit(legion_jail::shim::main(&argv[2..]));
+    if argv.get(1).map(String::as_str) == Some(CRUN_SHIM) {
+        std::process::exit(legion_crun::shim::main(&argv[2..]));
     }
     std::thread::Builder::new()
         .name("legion-main".into())
@@ -1598,6 +1590,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             node_name,
             infra_image,
             zfs_root,
+            oci_runtime,
             managers,
             metrics_listen,
             console_listen,
@@ -1688,6 +1681,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 node_name,
                 infra_image,
                 zfs_root,
+                oci_runtime,
                 managers,
                 metrics_listen,
                 vip,
@@ -1729,10 +1723,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 witness,
             )
             .await?;
-            // A witness runs no pods: pf is not its business.
-            if !witness {
-                doctor::offer_pf_fix();
-            }
             Ok(())
         }
         Command::Restore {
@@ -1796,19 +1786,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 },
         } => app::dry_run(&catalog, &app, &set, variant.as_deref(), name, namespace).await,
         Command::Doctor {
-            fix: Some(_),
-            yes,
-            pf_conf,
-            ..
-        } => doctor::fix_pf(
+            zfs_root,
+            oci_runtime,
+            json,
+        } => doctor::run(
             &legion_sys::Shell::new(),
-            &pf_conf,
-            &[doctor::LEGION_HOOKS],
-            yes,
+            zfs_root.as_deref(),
+            &oci_runtime,
+            json,
         ),
-        Command::Doctor { zfs_root, json, .. } => {
-            doctor::run(&legion_sys::Shell::new(), zfs_root.as_deref(), json)
-        }
         Command::Local(cli) => {
             tracing_subscriber::fmt()
                 .with_env_filter(

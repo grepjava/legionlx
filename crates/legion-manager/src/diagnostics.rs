@@ -375,14 +375,13 @@ mod tests {
             "an agent from before --fix pf says nothing of it"
         );
 
-        // An agent with it says what `--fix pf` would do, carried as it is.
-        let hooks = legion_sys::pffix::Hooks {
-            anchor: "legion/*",
-            lines: legion_net::lb::HOOKS,
-        };
+        // An agent with it says what a legacy `--fix pf` payload carries, kept as-is.
         let plan = json!({
             "path": "/nonexistent/pf.conf",
-            "plan": legion_sys::pffix::plan(None, &[hooks]),
+            "plan": {
+                "action": "change",
+                "added": ["anchor \"legion/*\""],
+            },
         });
         let said: Said = serde_json::from_value(json!({
             "ready": true, "findings": [], "pfFix": plan,

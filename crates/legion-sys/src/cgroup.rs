@@ -41,6 +41,10 @@ pub struct CgroupUsage {
     /// Number of times the OOM killer killed a process in this cgroup
     /// (`memory.events` -> `oom_kill`).
     pub oom_kill: u64,
+    /// Cumulative bytes read from block devices (`io.stat` -> sum of `rbytes=`).
+    pub io_read_bytes: u64,
+    /// Cumulative bytes written to block devices (`io.stat` -> sum of `wbytes=`).
+    pub io_write_bytes: u64,
 }
 
 fn io_err(op: &str, path: &Path, e: std::io::Error) -> Error {
@@ -113,11 +117,16 @@ pub fn read_usage(root: &Path, cgroup: &str) -> Result<CgroupUsage> {
     let oom_kill = read_opt("memory.events")?
         .and_then(|s| parse_key_u64(&s, "oom_kill"))
         .unwrap_or(0);
+    let (io_read_bytes, io_write_bytes) = read_opt("io.stat")?
+        .map(|s| parse_io_stat(&s))
+        .unwrap_or((0, 0));
     Ok(CgroupUsage {
         memory_current,
         cpu_usage_usec,
         pids_current,
         oom_kill,
+        io_read_bytes,
+        io_write_bytes,
     })
 }
 
@@ -153,6 +162,22 @@ pub fn remove(root: &Path, cgroup: &str) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(io_err("rmdir", &dir, e)),
     }
+}
+
+/// Sums `rbytes=<N>` and `wbytes=<N>` across all devices in cgroups v2 `io.stat`.
+pub fn parse_io_stat(text: &str) -> (u64, u64) {
+    let mut read = 0u64;
+    let mut write = 0u64;
+    for line in text.lines() {
+        for tok in line.split_whitespace().skip(1) {
+            if let Some(v) = tok.strip_prefix("rbytes=").and_then(|s| s.parse::<u64>().ok()) {
+                read = read.saturating_add(v);
+            } else if let Some(v) = tok.strip_prefix("wbytes=").and_then(|s| s.parse::<u64>().ok()) {
+                write = write.saturating_add(v);
+            }
+        }
+    }
+    (read, write)
 }
 
 /// Parses `<key> <value>` lines (as in `cpu.stat` and `memory.events`).
@@ -229,6 +254,11 @@ mod tests {
             "low 0\nhigh 0\nmax 2\noom 1\noom_kill 1\n",
         )
         .unwrap();
+        std::fs::write(
+            dir.join("io.stat"),
+            "259:0 rbytes=4096 wbytes=8192 rios=1 wios=2\n8:0 rbytes=1024 wbytes=2048\n",
+        )
+        .unwrap();
 
         let u = read_usage(root.path(), cg).unwrap();
         assert_eq!(
@@ -238,6 +268,8 @@ mod tests {
                 cpu_usage_usec: 123_456,
                 pids_current: 7,
                 oom_kill: 1,
+                io_read_bytes: 5_120,
+                io_write_bytes: 10_240,
             }
         );
 

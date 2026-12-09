@@ -14,8 +14,8 @@ legion-agent = { path = "crates/legion-agent" }
 legion-api = { path = "crates/legion-api" }
 legion-build = { path = "crates/legion-build" }
 legion-console = { path = "crates/legion-console" }
+legion-crun = { path = "crates/legion-crun" }
 legion-image = { path = "crates/legion-image" }
-legion-jail = { path = "crates/legion-jail" }
 legion-local = { path = "crates/legion-local" }
 legion-manager = { path = "crates/legion-manager" }
 legion-net = { path = "crates/legion-net" }

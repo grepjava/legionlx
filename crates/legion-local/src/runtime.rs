@@ -1,25 +1,21 @@
-//! Containers are Legion's: `legion_jail::JailRuntime` runs them, as a
-//! node does, and runs a build's `RUN` steps. What is the local mode's own is how
-//! `legion local run` asks for one: a standalone container (a jail of its own on
-//! the host's network), or with `--vnet` a pod jail and a member in it, as
-//! a cluster runs a pod, the pod on the local mode's bridge ([`crate::net`]). Containers get Legion's security defaults, with
-//! `--param` over them.
+//! Local container runtime over `legion_crun::CrunRuntime`: standalone
+//! containers on the host network, or `--vnet` / `--network bridge` pods in
+//! a Linux network namespace attached to the local bridge ([`crate::net`]).
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
-pub use legion_jail::{
+pub use legion_crun::{
     ANNOTATION_CPUSET, ANNOTATION_JAIL, ANNOTATION_MLOCK, ANNOTATION_PARENT, ANNOTATION_SYSV,
-    ANNOTATION_VNET, DEVFS_RULESET,
+    ANNOTATION_VNET, Config, CrunRuntime, DEFAULT_OCI_RUNTIME, Starting, Step, StepMount,
+    StepNetwork,
 };
-pub use legion_runtime::{ContainerSpec, Mount};
-use legion_sys::{RctlRule, Resource, Sys};
-
-#[cfg(not(unix))]
-pub use elsewhere::{Config, JailRuntime, Step, StepMount, StepNetwork};
-#[cfg(unix)]
-pub use legion_jail::{Config, JailRuntime, Step, StepMount, StepNetwork};
+pub use legion_runtime::{ContainerSpec, Mount, ResourceLimits, Runtime};
+use legion_sys::{IfConfig, Ipv4Net, Sys};
 
 use crate::Error;
+use crate::net::{self, Leases};
 
 /// On a member the local mode made a pod for: the pod's id.
 pub const LABEL_POD: &str = "legion.local.pod";
@@ -33,12 +29,12 @@ pub const LABEL_PORTS: &str = "legion.local.ports";
 /// The network a container is on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Network {
-    /// The host's, in a jail of its own.
+    /// The host's network namespace.
     #[default]
     Host,
-    /// A pod's VNET, on the local mode's bridge.
+    /// A pod's Linux network namespace attached to the local bridge.
     Bridge,
-    /// A pod's VNET with only its loopback.
+    /// A pod's Linux network namespace with only loopback (`lo`).
     None,
 }
 
@@ -55,7 +51,7 @@ pub struct RunSpec {
     pub work_dir: Option<String>,
     pub hostname: Option<String>,
     pub mounts: Vec<Mount>,
-    /// jail(8) parameters, over Legion's security defaults.
+    /// Security / runtime parameters, over Legion's security defaults.
     pub params: Vec<(String, String)>,
     pub network: Network,
     /// Published, with [`Network::Bridge`].
@@ -64,21 +60,19 @@ pub struct RunSpec {
     /// `msg`, `sem`, `shm`.
     pub sysv: Vec<String>,
     pub limits: Limits,
-    /// The CPUs it may run on, as `cpuset -l` takes them.
+    /// The CPUs it may run on (`cpuset.cpus`, e.g. `0-3,6`).
     pub cpuset: Option<String>,
 }
 
-/// Resource limits for a container or a build's `RUN` steps, held by
-/// rctl(8) rules on the jail. A rule may name a jail before it exists, so
-/// they are set before anything runs in it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Resource limits for a container or a build's `RUN` steps, enforced via
+/// Linux cgroups v2 (`memory.max`, `cpu.max`, `pids.max`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes of resident memory for each process: one going past it is
-    /// killed. A Legion node also holds the container's total to it.
+    /// Hard memory limit in bytes (`memory.max`).
     pub memory: Option<u64>,
-    /// CPUs' worth of time, as a percentage of one CPU.
+    /// CPU limit as a percentage of one CPU (e.g. `150` = 1.5 CPUs).
     pub pcpu: Option<u64>,
-    /// Processes at a time.
+    /// Maximum number of processes/threads (`pids.max`).
     pub pids: Option<u64>,
 }
 
@@ -115,91 +109,21 @@ impl Limits {
         *self == Limits::default()
     }
 
-    /// The rules holding these limits on `jail`.
-    pub fn rules(&self, jail: &str) -> Vec<RctlRule> {
-        [
-            (Resource::MemoryUse, self.memory),
-            (Resource::Pcpu, self.pcpu),
-            (Resource::MaxProc, self.pids),
-        ]
-        .into_iter()
-        .filter_map(|(resource, amount)| {
-            amount.map(|amount| RctlRule {
-                jail: jail.to_owned(),
-                resource,
-                amount,
-            })
-        })
-        .collect()
-    }
-}
-
-/// Sets `limits` on `jail`, replacing any rules it had.
-pub fn limit(sys: &dyn Sys, jail: &str, limits: &Limits) -> Result<(), Error> {
-    if limits.is_empty() {
-        return Ok(());
-    }
-    let racct = legion_sys::check::racct(sys);
-    if racct.state != legion_sys::check::State::Met {
-        return Err(Error::Runtime(format!(
-            "resource limits need rctl: {}",
-            racct.remedy.unwrap_or(racct.detail)
-        )));
-    }
-    unlimit(sys, jail);
-    add_rules(sys, jail, &limits.rules(jail), |r| sys.rctl_add(r))
-}
-
-/// Limits set on a jail, taken away when this is dropped: however what
-/// runs under them ends, by an error or cancelled.
-pub struct Limited<'a> {
-    sys: &'a dyn Sys,
-    jail: String,
-}
-
-impl Drop for Limited<'_> {
-    fn drop(&mut self) {
-        unlimit(self.sys, &self.jail);
-    }
-}
-
-/// [`limit`], for as long as the [`Limited`] returned lives; with no
-/// limits, nothing is set or taken away.
-pub fn limited<'a>(
-    sys: &'a dyn Sys,
-    jail: &str,
-    limits: &Limits,
-) -> Result<Option<Limited<'a>>, Error> {
-    if limits.is_empty() {
-        return Ok(None);
-    }
-    limit(sys, jail, limits)?;
-    Ok(Some(Limited {
-        sys,
-        jail: jail.to_owned(),
-    }))
-}
-
-/// Adds `rules` to `jail` with `add`; one that fails takes those added
-/// before it away, as nothing would remove them without a container.
-fn add_rules(
-    sys: &dyn Sys,
-    jail: &str,
-    rules: &[RctlRule],
-    add: impl Fn(&RctlRule) -> legion_sys::Result<()>,
-) -> Result<(), Error> {
-    for rule in rules {
-        if let Err(e) = add(rule) {
-            unlimit(sys, jail);
-            return Err(Error::Runtime(format!("setting the limit {rule}: {e}")));
+    /// Converts these local CLI limits into OCI/cgroups v2 [`ResourceLimits`].
+    pub fn to_resource_limits(&self, cpuset_cpus: Option<String>) -> ResourceLimits {
+        let period = legion_sys::cgroup::DEFAULT_CPU_PERIOD_US;
+        let cpu_quota_us = self
+            .pcpu
+            .map(|pct| pct.saturating_mul(period).div_ceil(100).max(1));
+        ResourceLimits {
+            memory_bytes: self.memory,
+            cpu_quota_us,
+            cpu_period_us: cpu_quota_us.map(|_| period),
+            pids_max: self.pids,
+            openfiles: None,
+            cpuset_cpus,
         }
     }
-    Ok(())
-}
-
-/// Drops `jail`'s rules, if it has any.
-pub fn unlimit(sys: &dyn Sys, jail: &str) {
-    let _ = sys.rctl_remove_jail(jail);
 }
 
 /// The member `spec` asks for, its pod not yet named.
@@ -244,11 +168,12 @@ pub fn member_spec(spec: &RunSpec) -> Result<ContainerSpec, Error> {
         hostname: spec.hostname.clone(),
         annotations,
         mounts: spec.mounts.clone(),
+        limits: spec.limits.to_resource_limits(spec.cpuset.clone()),
         ..Default::default()
     })
 }
 
-/// The jail parameter `--sysv` names: `sysvmsg` for `msg`.
+/// The security parameter `--sysv` names: `sysvmsg` for `msg`.
 pub fn sysv_param(kind: &str) -> Result<&'static str, Error> {
     match kind.trim() {
         "msg" | "sysvmsg" => Ok("sysvmsg"),
@@ -260,8 +185,8 @@ pub fn sysv_param(kind: &str) -> Result<&'static str, Error> {
     }
 }
 
-/// `build --param` (`KEY=VALUE`) and `--sysv`: jail parameters for `RUN`
-/// steps, each kind of SysV IPC a step's own.
+/// `build --param` (`KEY=VALUE`) and `--sysv`: security parameters for `RUN`
+/// steps.
 pub fn step_params(params: &[String], sysv: &[String]) -> Result<Vec<(String, String)>, Error> {
     let mut out = Vec::new();
     for s in sysv {
@@ -274,7 +199,7 @@ pub fn step_params(params: &[String], sysv: &[String]) -> Result<Vec<(String, St
     Ok(out)
 }
 
-/// The pod a `--vnet` member runs in: a VNET jail running nothing.
+/// The pod a `--vnet` member runs in: a Linux network namespace running nothing.
 pub fn pod_spec(spec: &RunSpec) -> ContainerSpec {
     ContainerSpec {
         name: format!("{}-pod", spec.name),
@@ -286,319 +211,151 @@ pub fn pod_spec(spec: &RunSpec) -> ContainerSpec {
     }
 }
 
-#[cfg(unix)]
-mod containers {
-    use std::net::Ipv4Addr;
-    use std::time::Duration;
-
-    use legion_runtime::Runtime;
-    use legion_sys::{IfConfig, Ipv4Net};
-
-    use super::*;
-    use crate::net::{self, Leases};
-
-    /// Creates the container `spec` asks for (and with `--vnet` starts its
-    /// pod, on the bridge) and returns its id.
-    pub async fn create(
-        rt: &JailRuntime,
-        sys: &dyn Sys,
-        leases: &Leases,
-        spec: &RunSpec,
-    ) -> Result<(String, legion_jail::Starting), Error> {
-        let mut member = member_spec(spec)?;
-        let mut pod = None;
-        if spec.network != Network::Host {
-            let mut pod_spec = pod_spec(spec);
-            // Held until the address is recorded as the pod's.
-            let mut lease = None;
-            if spec.network == Network::Bridge {
-                let held = leases.lock()?;
-                held.same_network(sys)?;
-                net::ensure(sys)?;
-                let ip = held.allocate(sys, &spec.ports)?;
-                pod_spec.labels.insert(LABEL_IP.to_owned(), ip.to_string());
-                if !spec.ports.is_empty() {
-                    let ports: Vec<String> = spec.ports.iter().map(ToString::to_string).collect();
-                    pod_spec
-                        .labels
-                        .insert(LABEL_PORTS.to_owned(), ports.join(","));
-                }
-                lease = Some((held, ip));
+/// Creates the container `spec` asks for (and with `--vnet` starts its pod
+/// network namespace on the bridge) and returns its id.
+pub async fn create(
+    rt: &CrunRuntime,
+    sys: &dyn Sys,
+    leases: &Leases,
+    spec: &RunSpec,
+) -> Result<(String, Starting), Error> {
+    let mut member = member_spec(spec)?;
+    let mut pod = None;
+    if spec.network != Network::Host {
+        let mut pod_spec = pod_spec(spec);
+        let mut lease = None;
+        if spec.network == Network::Bridge {
+            let held = leases.lock()?;
+            held.same_network(sys)?;
+            net::ensure(sys)?;
+            let ip = held.allocate(sys, &spec.ports)?;
+            pod_spec.labels.insert(LABEL_IP.to_owned(), ip.to_string());
+            if !spec.ports.is_empty() {
+                let ports: Vec<String> = spec.ports.iter().map(ToString::to_string).collect();
+                pod_spec
+                    .labels
+                    .insert(LABEL_PORTS.to_owned(), ports.join(","));
             }
-            let id = rt.create(&pod_spec).await?;
-            pod = Some(id.clone());
-            let started = async {
-                rt.start(&id).await?;
-                sys.jail_set(&id, &[("children.max", "1")])?;
-                // A new VNET's loopback has only ::1; the pod's members
-                // expect 127.0.0.1 too, as on a node.
-                sys.interface_configure(
-                    Some(&id),
-                    "lo0",
-                    &IfConfig {
-                        addr: Some(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8)),
-                        up: true,
-                        ..Default::default()
-                    },
-                )?;
-                if let Some((held, ip)) = &lease {
-                    held.record(*ip, &id, &spec.ports)?;
-                    net::attach(sys, &id, *ip, &spec.ports)?;
-                }
-                Ok::<_, Error>(())
-            };
-            if let Err(e) = started.await {
-                if let Some((held, ip)) = lease {
-                    // What attach did, if anything: its pf rules and epair.
-                    // Left there, they keep the address, for a later
-                    // allocation to take them away.
-                    let torn = net::detach(sys, &id);
-                    drop(held);
-                    if torn.is_ok() {
-                        let _ = leases.release(ip, &id);
-                    }
-                }
-                let _ = rt.remove(&id).await;
-                return Err(e);
-            }
-            drop(lease);
-            member
-                .annotations
-                .insert(ANNOTATION_PARENT.to_owned(), id.clone());
-            member.labels.insert(LABEL_POD.to_owned(), id);
+            lease = Some((held, ip));
         }
-        let made = async {
-            let (id, starting) = rt.create_for_run(&member).await?;
-            if let Err(e) = limit(sys, &jail_of(&id, pod.as_deref()), &spec.limits) {
-                // Its remove waits for no start but this one.
-                drop(starting);
-                let _ = rt.remove(&id).await;
-                return Err(e);
+        let id = rt.create(&pod_spec).await?;
+        pod = Some(id.clone());
+        let started = async {
+            rt.start(&id).await?;
+            sys.interface_configure(
+                Some(&id),
+                "lo",
+                &IfConfig {
+                    addr: Some(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8)),
+                    up: true,
+                    ..Default::default()
+                },
+            )?;
+            if let Some((held, ip)) = &lease {
+                held.record(*ip, &id, &spec.ports)?;
+                net::attach(sys, &id, *ip, &spec.ports)?;
             }
-            Ok((id, starting))
+            Ok::<_, Error>(())
         };
-        match made.await {
-            Ok(made) => Ok(made),
-            Err(e) => {
-                if let Some(p) = pod {
-                    // Its published ports must not reach whoever takes its
-                    // address next.
-                    let _ = unplug(rt, sys, leases, &p).await;
-                    let _ = rt.remove(&p).await;
+        if let Err(e) = started.await {
+            if let Some((held, ip)) = lease {
+                let torn = net::detach(sys, &id);
+                drop(held);
+                if torn.is_ok() {
+                    let _ = leases.release(ip, &id);
                 }
-                Err(e)
             }
+            let _ = rt.remove(&id).await;
+            return Err(e);
         }
+        drop(lease);
+        member
+            .annotations
+            .insert(ANNOTATION_PARENT.to_owned(), id.clone());
+        member.labels.insert(LABEL_POD.to_owned(), id);
     }
-
-    /// The jail Legion's runtime runs container `id` in.
-    fn jail_of(id: &str, pod: Option<&str>) -> String {
-        match pod {
-            Some(p) => format!("{p}.{id}"),
-            None => id.to_owned(),
-        }
-    }
-
-    /// The pod `id` runs in, if the local mode made one for it.
-    async fn pod_of(rt: &JailRuntime, id: &str) -> Result<Option<String>, Error> {
-        Ok(rt.inspect(id).await?.config.labels.get(LABEL_POD).cloned())
-    }
-
-    /// Takes a stopped pod off the bridge and frees its address: a stopped
-    /// pod does not start again. If its pf rules or epair cannot be taken
-    /// away, the address stays taken (its redirects would reach whoever
-    /// had it next), and a later allocation tries again once the pod's
-    /// jail is gone.
-    async fn unplug(
-        rt: &JailRuntime,
-        sys: &dyn Sys,
-        leases: &Leases,
-        pod: &str,
-    ) -> Result<(), Error> {
-        let Ok(status) = rt.inspect(pod).await else {
-            return Ok(());
-        };
-        if let Some(ip) = status.config.labels.get(LABEL_IP) {
-            net::detach(sys, pod)?;
-            if let Ok(ip) = ip.parse() {
-                leases.release(ip, pod)?;
+    match rt.create_for_run(&member).await {
+        Ok(made) => Ok(made),
+        Err(e) => {
+            if let Some(p) = pod {
+                let _ = unplug(rt, sys, leases, &p).await;
+                let _ = rt.remove(&p).await;
             }
+            Err(e.into())
         }
-        Ok(())
-    }
-
-    /// Stops a container, then its pod.
-    pub async fn stop(
-        rt: &JailRuntime,
-        sys: &dyn Sys,
-        leases: &Leases,
-        id: &str,
-        timeout: Duration,
-    ) -> Result<(), Error> {
-        rt.stop(id, timeout).await?;
-        stop_pod(rt, sys, leases, id).await
-    }
-
-    /// Stops the pod of a container that has stopped, freeing its address
-    /// and ports.
-    pub async fn stop_pod(
-        rt: &JailRuntime,
-        sys: &dyn Sys,
-        leases: &Leases,
-        id: &str,
-    ) -> Result<(), Error> {
-        if let Some(p) = pod_of(rt, id).await? {
-            match rt.stop(&p, Duration::ZERO).await {
-                Err(e) if !e.is_not_found() => return Err(e.into()),
-                _ => {}
-            }
-            unplug(rt, sys, leases, &p).await?;
-        }
-        Ok(())
-    }
-
-    /// Removes a container, then its pod, and the container's limits.
-    pub async fn remove(
-        rt: &JailRuntime,
-        sys: &dyn Sys,
-        leases: &Leases,
-        id: &str,
-    ) -> Result<(), Error> {
-        let pod = pod_of(rt, id).await?;
-        rt.remove(id).await?;
-        unlimit(sys, &jail_of(id, pod.as_deref()));
-        if let Some(p) = pod {
-            // The pod goes even so: its lease, kept, outlives it.
-            let unplugged = unplug(rt, sys, leases, &p).await;
-            match rt.remove(&p).await {
-                Err(e) if !e.is_not_found() => return Err(e.into()),
-                _ => {}
-            }
-            unplugged?;
-        }
-        Ok(())
     }
 }
 
-#[cfg(unix)]
-pub use containers::{create, remove, stop, stop_pod};
+/// The pod `id` runs in, if the local mode made one for it.
+async fn pod_of(rt: &CrunRuntime, id: &str) -> Result<Option<String>, Error> {
+    Ok(rt.inspect(id).await?.config.labels.get(LABEL_POD).cloned())
+}
 
-/// Elsewhere than FreeBSD there are no jails: the store and builds work,
-/// up to a `RUN` step.
-#[cfg(not(unix))]
-mod elsewhere {
-    use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-
-    use legion_image::Store;
-    use legion_sys::Sys;
-
-    pub struct Config {
-        pub state_dir: PathBuf,
-        pub dataset: Option<String>,
-        pub shim: Vec<OsString>,
-        pub prune_images: bool,
-    }
-
-    pub struct JailRuntime;
-
-    pub struct Step<'a> {
-        pub name: &'a str,
-        pub root: &'a Path,
-        pub argv: &'a [String],
-        pub env: &'a [String],
-        pub user: &'a str,
-        pub work_dir: &'a str,
-        pub mounts: &'a [StepMount],
-        pub network: StepNetwork,
-        pub params: &'a [(String, String)],
-        pub cpuset: Option<&'a str>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum StepMount {
-        Nullfs {
-            source: PathBuf,
-            target: String,
-            read_only: bool,
-        },
-        Tmpfs {
-            target: String,
-            size: Option<u64>,
-        },
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum StepNetwork {
-        Host,
-        None,
-    }
-
-    impl JailRuntime {
-        pub fn new(_: Arc<dyn Sys>, _: Arc<Store>, config: Config) -> std::io::Result<Self> {
-            std::fs::create_dir_all(&config.state_dir)?;
-            Ok(JailRuntime)
-        }
-
-        pub async fn run_step(&self, _: &Step<'_>) -> legion_runtime::Result<i32> {
-            Err(legion_runtime::Error::Failed(
-                "RUN steps run in jails, which need FreeBSD".to_owned(),
-            ))
-        }
-
-        pub async fn list(
-            &self,
-            _: &[(&str, &str)],
-        ) -> legion_runtime::Result<Vec<legion_runtime::ContainerSummary>> {
-            Ok(Vec::new())
+async fn unplug(rt: &CrunRuntime, sys: &dyn Sys, leases: &Leases, pod: &str) -> Result<(), Error> {
+    let Ok(status) = rt.inspect(pod).await else {
+        return Ok(());
+    };
+    if let Some(ip) = status.config.labels.get(LABEL_IP) {
+        net::detach(sys, pod)?;
+        if let Ok(ip) = ip.parse() {
+            leases.release(ip, pod)?;
         }
     }
+    Ok(())
+}
+
+/// Stops a container, then its pod.
+pub async fn stop(
+    rt: &CrunRuntime,
+    sys: &dyn Sys,
+    leases: &Leases,
+    id: &str,
+    timeout: Duration,
+) -> Result<(), Error> {
+    rt.stop(id, timeout).await?;
+    stop_pod(rt, sys, leases, id).await
+}
+
+/// Stops the pod of a container that has stopped, freeing its address and ports.
+pub async fn stop_pod(
+    rt: &CrunRuntime,
+    sys: &dyn Sys,
+    leases: &Leases,
+    id: &str,
+) -> Result<(), Error> {
+    if let Some(p) = pod_of(rt, id).await? {
+        match rt.stop(&p, Duration::ZERO).await {
+            Err(e) if !e.is_not_found() => return Err(e.into()),
+            _ => {}
+        }
+        unplug(rt, sys, leases, &p).await?;
+    }
+    Ok(())
+}
+
+/// Removes a container, then its pod.
+pub async fn remove(
+    rt: &CrunRuntime,
+    sys: &dyn Sys,
+    leases: &Leases,
+    id: &str,
+) -> Result<(), Error> {
+    let pod = pod_of(rt, id).await?;
+    rt.remove(id).await?;
+    if let Some(p) = pod {
+        let unplugged = unplug(rt, sys, leases, &p).await;
+        match rt.remove(&p).await {
+            Err(e) if !e.is_not_found() => return Err(e.into()),
+            _ => {}
+        }
+        unplugged?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_limit_that_fails_takes_the_others_away() {
-        let sys = legion_sys::FakeSys::new();
-        let limits = Limits {
-            memory: Some(64 << 20),
-            pcpu: Some(50),
-            pids: Some(10),
-        };
-        let rules = limits.rules("j");
-        // The third fails: the two before it are gone again.
-        let err = add_rules(&sys, "j", &rules, |r| {
-            if r.resource == Resource::MaxProc {
-                Err(legion_sys::Error::NotFound("no".to_owned()))
-            } else {
-                sys.rctl_add(r)
-            }
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("setting the limit"), "{err}");
-        assert!(sys.rctl_rules().is_empty(), "{:?}", sys.rctl_rules());
-        // All added, all are kept.
-        add_rules(&sys, "j", &rules, |r| sys.rctl_add(r)).unwrap();
-        assert_eq!(sys.rctl_rules().len(), 3);
-    }
-
-    #[test]
-    fn limits_go_with_their_guard() {
-        let sys = legion_sys::FakeSys::new();
-        sys.sysctl_set("kern.racct.enable", "1").unwrap();
-        let limits = Limits {
-            pids: Some(10),
-            ..Default::default()
-        };
-        let held = limited(&sys, "step", &limits).unwrap();
-        assert_eq!(sys.rctl_rules().len(), 1);
-        drop(held);
-        assert!(sys.rctl_rules().is_empty());
-        assert!(limited(&sys, "step", &Limits::default()).unwrap().is_none());
-    }
 
     #[test]
     fn members_get_legions_defaults_with_params_over_them() {
@@ -611,6 +368,8 @@ mod tests {
             ],
             allow_mlock: true,
             sysv: vec!["shm".to_owned()],
+            limits: Limits::parse(Some("256m"), Some("1.5"), Some(64)).unwrap(),
+            cpuset: Some("0-1".to_owned()),
             ..Default::default()
         };
         let m = member_spec(&spec).unwrap();
@@ -619,6 +378,11 @@ mod tests {
         assert!(jail.ends_with(" securelevel=0 allow.raw_sockets"), "{jail}");
         assert_eq!(m.annotations[ANNOTATION_MLOCK], "true");
         assert_eq!(m.annotations["org.freebsd.jail.sysvshm"], "inherit");
+        assert_eq!(m.limits.memory_bytes, Some(256 << 20));
+        assert_eq!(m.limits.cpu_quota_us, Some(150_000));
+        assert_eq!(m.limits.cpu_period_us, Some(100_000));
+        assert_eq!(m.limits.pids_max, Some(64));
+        assert_eq!(m.limits.cpuset_cpus.as_deref(), Some("0-1"));
         assert!(!m.annotations.contains_key(ANNOTATION_VNET));
         assert!(!m.annotations.contains_key(ANNOTATION_PARENT));
 
@@ -640,17 +404,15 @@ mod tests {
     }
 
     #[test]
-    fn limits_become_rctl_rules() {
+    fn limits_convert_to_cgroups_v2_resource_limits() {
         let l = Limits::parse(Some("512m"), Some("1.5"), Some(64)).unwrap();
-        let rules: Vec<String> = l.rules("j").iter().map(ToString::to_string).collect();
-        assert_eq!(
-            rules,
-            [
-                "jail:j:memoryuse:sigkill=536870912/process",
-                "jail:j:pcpu:deny=150",
-                "jail:j:maxproc:deny=64"
-            ]
-        );
+        let rl = l.to_resource_limits(Some("0-3".into()));
+        assert_eq!(rl.memory_bytes, Some(512 << 20));
+        assert_eq!(rl.cpu_quota_us, Some(150_000));
+        assert_eq!(rl.cpu_period_us, Some(100_000));
+        assert_eq!(rl.pids_max, Some(64));
+        assert_eq!(rl.cpuset_cpus.as_deref(), Some("0-3"));
+
         assert!(Limits::parse(None, None, None).unwrap().is_empty());
         assert_eq!(
             Limits::parse(None, Some("0.001"), None).unwrap().pcpu,

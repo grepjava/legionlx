@@ -1,7 +1,7 @@
-//! What `legion doctor` checks: whether this host can run Legion. The checks
-//! are shared with `legion local` in [`legion_sys::check`]; what their findings mean
-//! for a node is here, where both the CLI and each agent (for the cluster's
-//! diagnostics) read it. It changes nothing on the host.
+//! What `legion doctor` checks: whether this Linux host can run Legion. The
+//! checks are shared with `legion local` in [`legion_sys::check`]; what their
+//! findings mean for a node is here, where both the CLI and each agent (for
+//! the cluster's diagnostics) read it. It changes nothing on the host.
 
 use legion_sys::Sys;
 use legion_sys::check::{self, Finding, State};
@@ -29,22 +29,25 @@ fn entry(need: Need, finding: Finding) -> Entry {
 }
 
 pub fn examine(sys: &dyn Sys, zfs_root: Option<&str>) -> Vec<Entry> {
+    examine_with(sys, zfs_root, "crun")
+}
+
+pub fn examine_with(sys: &dyn Sys, zfs_root: Option<&str>, oci_runtime: &str) -> Vec<Entry> {
     use Need::{Advised, Required};
     let mut found: Vec<_> = crate::MODULES
         .iter()
         .map(|m| entry(Required, check::module(sys, m)))
         .collect();
-    found.push(entry(
-        Required,
-        check::pf_anchors(sys, "legion/*", legion_net::lb::HOOKS),
-    ));
+    found.push(entry(Required, check::oci_runtime(sys, oci_runtime)));
+    found.push(entry(Required, check::nftables(sys)));
     if let Some(root) = zfs_root {
         found.push(entry(Required, check::zfs_root(sys, root)));
     }
-    // Pods with limits go to other nodes; the agent sets the rest at start.
-    found.push(entry(Advised, check::racct(sys)));
-    found.push(entry(Advised, check::forwarding(sys)));
-    found.push(entry(Advised, check::bridge_filtering(sys)));
+    // Pods with limits go to other nodes if cgroups v2 controllers are missing;
+    // the agent enables forwarding/bridge sysctls at start when possible.
+    found.push(entry(Advised, check::cgroups_v2(sys)));
+    found.push(entry(Advised, check::ip_forwarding(sys)));
+    found.push(entry(Advised, check::br_netfilter(sys)));
     found
 }
 
@@ -92,27 +95,6 @@ pub fn verdict(found: &[Entry]) -> Option<&'static str> {
     }
 }
 
-/// The host's pf configuration, which `legion doctor --fix pf` changes.
-const PF_CONF: &str = "/etc/pf.conf";
-
-/// What `legion doctor --fix pf` would do to `path`, for the console to
-/// show before anyone runs it: `{"path", "plan"}`, or why the file could
-/// not be read.
-pub fn pf_fix(path: &str) -> serde_json::Value {
-    use legion_sys::pffix::{self, Files, Hooks, HostFiles};
-    let hooks = Hooks {
-        anchor: "legion/*",
-        lines: legion_net::lb::HOOKS,
-    };
-    match HostFiles.read(path) {
-        Ok(current) => serde_json::json!({
-            "path": path,
-            "plan": pffix::plan(current.as_deref(), &[hooks]),
-        }),
-        Err(e) => serde_json::json!({ "path": path, "error": e }),
-    }
-}
-
 /// A manager's session asking what this node's doctor finds:
 /// `{"ready": …, "findings": […]}` as JSON on `stdout`, each finding as
 /// `legion doctor --json` writes it, then `exit_code` 0.
@@ -123,11 +105,8 @@ pub(crate) async fn send(
     use legion_proto::v1::SessionFrame;
     use legion_proto::v1::session_frame::Frame;
     let root = volumes.zfs_root.clone();
-    let (found, pf_fix) = crate::task::blocking(&volumes.sys, move |sys| {
-        (examine(sys, root.as_deref()), pf_fix(PF_CONF))
-    })
-    .await;
-    let said = serde_json::json!({ "ready": ready(&found), "findings": found, "pfFix": pf_fix });
+    let found = crate::task::blocking(&volumes.sys, move |sys| examine(sys, root.as_deref())).await;
+    let said = serde_json::json!({ "ready": ready(&found), "findings": found, "pfFix": serde_json::Value::Null });
     let json = serde_json::to_vec(&said)
         .map_err(|e| tonic::Status::internal(format!("the findings: {e}")))?;
     for frame in [Frame::Stdout(json), Frame::ExitCode(0)] {
@@ -145,16 +124,11 @@ mod tests {
     #[test]
     fn a_nodes_status_carries_what_is_not_met() {
         let sys = FakeSys::new();
-        sys.sysctl_set("net.inet.ip.forwarding", "1").unwrap();
-        sys.sysctl_set("net.link.bridge.pfil_member", "1").unwrap();
-        sys.sysctl_set("net.link.bridge.pfil_local_phys", "1")
-            .unwrap();
-        sys.set_main_rules(&format!("{}\n", legion_net::lb::HOOKS.join("\n")));
         sys.zfs_create("tank/legion", &[]).unwrap();
         assert_eq!(lacks(&examine(&sys, Some("tank/legion"))), []);
 
-        sys.set_main_rules("");
-        sys.sysctl_set("net.inet.ip.forwarding", "0").unwrap();
+        sys.remove_module("wireguard");
+        sys.sysctl_set("net.ipv4.ip_forward", "0").unwrap();
         let lacks = lacks(&examine(&sys, Some("tank/legion")));
         let said: Vec<_> = lacks
             .iter()
@@ -163,7 +137,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                ("pf.anchors", "required", "unmet"),
+                ("module.wireguard", "required", "unsupported"),
                 ("forwarding", "advised", "unmet"),
             ]
         );

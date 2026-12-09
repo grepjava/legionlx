@@ -1,5 +1,5 @@
-//! `legion daemon`: on a manager node the manager, and on FreeBSD the agent
-//! running tasks as jails; on a worker node only the agent. The agent follows its work through the
+//! `legion daemon`: on a manager node the manager, and on Linux the agent
+//! running tasks as OCI containers; on a worker node only the agent. The agent follows its work through the
 //! managers' dispatcher either way, its own manager first.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -23,6 +23,7 @@ pub struct Options {
     pub node_name: Option<String>,
     pub infra_image: Option<String>,
     pub zfs_root: Option<String>,
+    pub oci_runtime: PathBuf,
     /// Workers: managers to call instead of those recorded at join.
     pub managers: Vec<String>,
     /// Where to serve Prometheus metrics, if anywhere.
@@ -128,7 +129,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     // The agent calls this manager as the node, with the same credentials.
     let control = GrpcControl::new(&node, vec![advertise.clone()], Some(credentials.clone()))
         .map_err(|e| anyhow::anyhow!(e))?;
-    let run_agent = opts.agent && !witness && cfg!(target_os = "freebsd");
+    let run_agent = opts.agent && !witness && cfg!(target_os = "linux");
     // Kept with the other private keys, so that autolock seals it too.
     let wireguard = run_agent.then(|| {
         let sys = legion_sys::Shell::new();
@@ -411,8 +412,8 @@ async fn run_worker(opts: &Options, pki: &crate::pki::Pki, hostname: String) -> 
             );
         }
     }
-    if !(opts.agent && cfg!(target_os = "freebsd")) {
-        bail!("a worker runs tasks only: it needs the agent, on FreeBSD");
+    if !(opts.agent && cfg!(target_os = "linux")) {
+        bail!("a worker runs tasks only: it needs the agent, on Linux");
     }
     if opts.vip.is_some() {
         bail!("--vip is the managers' address; this node is a worker");
@@ -742,7 +743,7 @@ async fn start_agent(
         });
     }
     let sys: Arc<dyn legion_sys::Sys> = Arc::new(legion_sys::Shell::new());
-    let runtime = Arc::new(jail_runtime(opts, &sys, Some(cluster_registry))?);
+    let runtime = Arc::new(crun_runtime(opts, &sys, Some(cluster_registry))?);
     let (task, metrics) = spawn_agent(config, runtime, sys, control, node, status, stopped);
     Ok(Running { task, metrics })
 }
@@ -794,11 +795,11 @@ pub async fn load_image(
 }
 
 #[cfg(unix)]
-fn jail_runtime(
+fn crun_runtime(
     opts: &Options,
     sys: &Arc<dyn legion_sys::Sys>,
     cluster_registry: Option<legion_image::ClusterRegistryHandle>,
-) -> anyhow::Result<legion_jail::JailRuntime> {
+) -> anyhow::Result<legion_crun::CrunRuntime> {
     let Some(zfs) = opts.zfs_root.as_deref() else {
         bail!("the agent keeps images and containers in ZFS: pass --zfs-root");
     };
@@ -810,27 +811,28 @@ fn jail_runtime(
         cluster_registry,
     )?;
     let exe = std::env::current_exe().context("finding this binary, for the supervisor")?;
-    legion_jail::JailRuntime::new(
+    legion_crun::CrunRuntime::new(
         sys.clone(),
         Arc::new(images),
-        legion_jail::Config {
-            state_dir: opts.data_dir.join("jails"),
-            dataset: Some(format!("{zfs}/jails")),
-            shim: vec![exe.into(), crate::JAIL_SHIM.into()],
+        legion_crun::Config {
+            state_dir: opts.data_dir.join("containers"),
+            dataset: Some(format!("{zfs}/containers")),
+            shim: vec![exe.into(), crate::CRUN_SHIM.into()],
+            oci_runtime: opts.oci_runtime.clone(),
             prune_images: true,
         },
     )
-    .context("starting the jail runtime")
+    .context("starting the container runtime")
 }
 
 /// Elsewhere the agent does not run; this only keeps the code building.
 #[cfg(not(unix))]
-fn jail_runtime(
+fn crun_runtime(
     _: &Options,
     _: &Arc<dyn legion_sys::Sys>,
     _: Option<legion_image::ClusterRegistryHandle>,
 ) -> anyhow::Result<legion_agent::fake::FakeRuntime> {
-    bail!("the agent runs tasks as jails, on FreeBSD")
+    bail!("the agent runs tasks as containers, on Linux")
 }
 
 fn spawn_agent<R: legion_agent::Runtime>(
@@ -976,16 +978,16 @@ fn write_persisted_node_name(data_dir: &Path, name: &str) -> anyhow::Result<()> 
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Updates `legion.node.id` in every `<data_dir>/jails/*/record.json` from
+/// Updates `legion.node.id` in every `<data_dir>/containers/*/record.json` from
 /// `old` to `new` so the agent adopts its running pods after restarting under
 /// the new node name.
 fn relabel_jails(data_dir: &Path, old: &str, new: &str) -> anyhow::Result<usize> {
     const LABEL_NODE: &str = "legion.node.id";
-    let jails_dir = data_dir.join("jails");
-    let entries = match std::fs::read_dir(&jails_dir) {
+    let containers_dir = data_dir.join("containers");
+    let entries = match std::fs::read_dir(&containers_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", jails_dir.display())),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", containers_dir.display())),
     };
     let mut updated = 0usize;
     for entry in entries {
@@ -994,18 +996,18 @@ fn relabel_jails(data_dir: &Path, old: &str, new: &str) -> anyhow::Result<usize>
         if !dir.is_dir() {
             continue;
         }
-        let Some(mut rec) = legion_jail::state::read::<legion_jail::state::Record>(
+        let Some(mut rec) = legion_crun::state::read::<legion_crun::state::Record>(
             &dir,
-            legion_jail::state::RECORD,
+            legion_crun::state::RECORD,
         )
-        .with_context(|| format!("reading jail record in {}", dir.display()))?
+        .with_context(|| format!("reading container record in {}", dir.display()))?
         else {
             continue;
         };
         if rec.labels.get(LABEL_NODE).map(String::as_str) == Some(old) {
             rec.labels.insert(LABEL_NODE.to_owned(), new.to_owned());
-            legion_jail::state::write(&dir, legion_jail::state::RECORD, &rec)
-                .with_context(|| format!("writing jail record in {}", dir.display()))?;
+            legion_crun::state::write(&dir, legion_crun::state::RECORD, &rec)
+                .with_context(|| format!("writing container record in {}", dir.display()))?;
             updated += 1;
         }
     }
@@ -1096,11 +1098,15 @@ fn node_name(hostname: &str) -> anyhow::Result<String> {
 }
 
 fn physical_memory() -> Option<u64> {
-    let out = std::process::Command::new("sysctl")
-        .args(["-n", "hw.physmem"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kib.saturating_mul(1024));
+            }
+        }
+    }
+    None
 }
 
 /// `legion restore`: replaces a stopped manager's store with one holding
@@ -1292,11 +1298,11 @@ mod tests {
     #[test]
     fn relabel_jails_updates_node_label_in_place() {
         let dir = tempfile::tempdir().unwrap();
-        let j1 = dir.path().join("jails").join("pod-1");
-        let j2 = dir.path().join("jails").join("pod-2");
+        let j1 = dir.path().join("containers").join("pod-1");
+        let j2 = dir.path().join("containers").join("pod-2");
         std::fs::create_dir_all(&j1).unwrap();
         std::fs::create_dir_all(&j2).unwrap();
-        let make = |id: &str, node: &str| legion_jail::state::Record {
+        let make = |id: &str, node: &str| legion_crun::state::Record {
             id: id.into(),
             name: id.into(),
             image: "img".into(),
@@ -1308,7 +1314,8 @@ mod tests {
             annotations: Default::default(),
             parent: None,
             standalone: false,
-            jail: id.into(),
+            netns: Some(id.into()),
+            cgroup: None,
             root: std::path::PathBuf::from("/"),
             dataset: None,
             argv: vec![],
@@ -1320,23 +1327,24 @@ mod tests {
             params: vec![],
             stop_signal: 15,
             stop_timeout: 10,
-            linux: false,
-            cpuset: None,
+            limits: Default::default(),
+            oci_runtime: std::path::PathBuf::from("crun"),
+            crun_root: std::path::PathBuf::new(),
         };
-        legion_jail::state::write(&j1, legion_jail::state::RECORD, &make("p1", "freebsd")).unwrap();
-        legion_jail::state::write(&j2, legion_jail::state::RECORD, &make("p2", "other")).unwrap();
+        legion_crun::state::write(&j1, legion_crun::state::RECORD, &make("p1", "node-a")).unwrap();
+        legion_crun::state::write(&j2, legion_crun::state::RECORD, &make("p2", "other")).unwrap();
 
-        let n = relabel_jails(dir.path(), "freebsd", "ryzenbsd").unwrap();
+        let n = relabel_jails(dir.path(), "node-a", "node-b").unwrap();
         assert_eq!(n, 1);
-        let r1: legion_jail::state::Record =
-            legion_jail::state::read(&j1, legion_jail::state::RECORD)
+        let r1: legion_crun::state::Record =
+            legion_crun::state::read(&j1, legion_crun::state::RECORD)
                 .unwrap()
                 .unwrap();
-        let r2: legion_jail::state::Record =
-            legion_jail::state::read(&j2, legion_jail::state::RECORD)
+        let r2: legion_crun::state::Record =
+            legion_crun::state::read(&j2, legion_crun::state::RECORD)
                 .unwrap()
                 .unwrap();
-        assert_eq!(r1.labels["legion.node.id"], "ryzenbsd");
+        assert_eq!(r1.labels["legion.node.id"], "node-b");
         assert_eq!(r1.labels["legion.task.uid"], "u1");
         assert_eq!(r2.labels["legion.node.id"], "other");
     }

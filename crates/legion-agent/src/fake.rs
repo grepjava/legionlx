@@ -30,35 +30,9 @@ use legion_sys::FakeSys;
 use tokio::sync::broadcast;
 
 use crate::pod::{
-    ANNOTATION_JAIL, ANNOTATION_MLOCK, ANNOTATION_PARENT, ANNOTATION_VNET, LABEL_ROLE, child_jail,
+    ANNOTATION_PARENT, ANNOTATION_VNET, LABEL_ROLE, cgroup_path,
 };
 use crate::runtime::{Login, Runtime};
-
-/// What `child` asks for that `parent` does not have, which FreeBSD refuses.
-fn beyond_parent(parent: &ContainerSpec, child: &ContainerSpec) -> Option<&'static str> {
-    let params = |s: &ContainerSpec| -> BTreeMap<String, String> {
-        let asked = s.annotations.get(ANNOTATION_JAIL);
-        asked
-            .map(String::as_str)
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|p| p.split_once('='))
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect()
-    };
-    let (theirs, ours) = (params(parent), params(child));
-    let has = |p: &BTreeMap<String, String>, k: &str| p.get(k).is_some_and(|v| v == "true");
-    let statfs = |p: &BTreeMap<String, String>| {
-        let level = p.get("enforce_statfs").and_then(|v| v.parse::<u8>().ok());
-        level.unwrap_or(legion_api::security::ENFORCE_STATFS)
-    };
-    let mlock = |s: &ContainerSpec| s.annotations.contains_key(ANNOTATION_MLOCK);
-    ["allow.raw_sockets", "allow.chflags"]
-        .into_iter()
-        .find(|k| has(&ours, k) && !has(&theirs, k))
-        .or((statfs(&ours) < statfs(&theirs)).then_some("enforce_statfs"))
-        .or((mlock(child) && !mlock(parent)).then_some("allow.mlock"))
-}
 
 pub struct FakeRuntime {
     sys: Arc<FakeSys>,
@@ -115,9 +89,8 @@ struct State {
     /// The network policy anchor's rules as each container (by name) last
     /// started.
     policy_at_start: BTreeMap<String, String>,
-    /// The rctl rules of each container's (by name) jail as it last
-    /// started.
-    rules_at_start: BTreeMap<String, Vec<String>>,
+    /// The cgroups v2 limits of each container (by name) as it last started.
+    limits_at_start: BTreeMap<String, legion_sys::CgroupLimits>,
     /// The code a stop leaves, by container name, as of a process that
     /// catches SIGTERM; 143 for the rest.
     stop_codes: BTreeMap<String, i32>,
@@ -184,7 +157,8 @@ struct Container {
     /// When it last started, in seconds since the epoch, as a runtime
     /// records it.
     started_at: i64,
-    jail: Option<String>,
+    cgroup: Option<String>,
+    oom_killed: bool,
 }
 
 /// An exec's stdin, whose token goes when it is dropped.
@@ -453,14 +427,19 @@ impl FakeRuntime {
         self.state().policy_at_start.get(name).cloned()
     }
 
-    /// The rctl rules the jail of the container `name` had as it last
-    /// started, for checking that its limits held from its first process.
-    pub fn rules_at_start(&self, name: &str) -> Vec<String> {
-        self.state()
-            .rules_at_start
-            .get(name)
-            .cloned()
-            .unwrap_or_default()
+    /// The cgroups v2 limits the container `name` had as it last started.
+    pub fn limits_at_start(&self, name: &str) -> Option<legion_sys::CgroupLimits> {
+        self.state().limits_at_start.get(name).cloned()
+    }
+
+    /// Simulates the container being killed by the cgroups v2 OOM killer.
+    pub fn exit_oom(&self, name: &str, code: i32) {
+        let id = self.id_of(name).expect("container exists");
+        let mut s = self.state();
+        if let Some(c) = s.containers.get_mut(&id) {
+            c.oom_killed = true;
+        }
+        self.die(&mut s, &id, code);
     }
 
     /// Containers created so far, removed ones included.
@@ -522,11 +501,17 @@ impl FakeRuntime {
         }
         c.running = false;
         c.exit_code = code;
-        let jail = c.jail.take();
+        if let Some(cg) = &c.cgroup
+            && legion_sys::Sys::cgroup_usage(self.sys.as_ref(), cg)
+                .is_ok_and(|u| u.oom_kill > 0)
+        {
+            c.oom_killed = true;
+        }
+        let is_pod = c.spec.annotations.contains_key(ANNOTATION_VNET);
         let labels = c.spec.labels.clone();
         let name = c.spec.name.clone();
-        // An infra jail takes its children with it.
-        if c.spec.annotations.contains_key(ANNOTATION_VNET) {
+        // Stopping a pod netns takes its member containers with it.
+        if is_pod {
             let children: Vec<String> = s
                 .containers
                 .iter()
@@ -543,9 +528,7 @@ impl FakeRuntime {
             for child in children {
                 self.die(s, &child, 137);
             }
-        }
-        if let Some(j) = jail {
-            self.sys.remove_jail(&j);
+            let _ = legion_sys::Sys::netns_delete(self.sys.as_ref(), id);
         }
         let mut attributes = labels;
         attributes.insert("name".into(), name);
@@ -597,14 +580,7 @@ impl Runtime for FakeRuntime {
 
     async fn image_os(&self, reference: &str) -> Result<Option<String>> {
         let s = self.state();
-        Ok(s.images.contains(reference).then(|| {
-            if s.linux.contains(reference) {
-                "linux"
-            } else {
-                "freebsd"
-            }
-            .to_owned()
-        }))
+        Ok(s.images.contains(reference).then(|| "linux".to_owned()))
     }
 
     async fn pull(&self, reference: &str, user: &str, logins: &[Login]) -> Result<()> {
@@ -619,7 +595,7 @@ impl Runtime for FakeRuntime {
         if s.foreign.contains(reference) {
             return Err(Error::Platform {
                 image: reference.to_owned(),
-                message: "no image for freebsd/arm64 (offered: freebsd/amd64)".into(),
+                message: "no image for linux/arm64 (offered: linux/amd64)".into(),
             });
         }
         if let Some(((username, password), users)) = s.private.get_mut(reference) {
@@ -642,7 +618,7 @@ impl Runtime for FakeRuntime {
             .map(|r| crate::runtime::CachedImage {
                 reference: r.clone(),
                 digest: format!("sha256:manifest-of-{r}"),
-                os: "freebsd".to_owned(),
+                os: "linux".to_owned(),
                 arch: "amd64".to_owned(),
                 layers: 1,
             })
@@ -684,7 +660,7 @@ impl Runtime for FakeRuntime {
         }
         // Two steps, the first a layer, as a small build writes them.
         let config = serde_json::json!({
-            "os": "freebsd",
+            "os": "linux",
             "architecture": "amd64",
             "created": "2026-11-15T00:00:00Z",
             "config": { "Entrypoint": ["/bin/sh", "-c"], "Cmd": ["serve"],
@@ -730,7 +706,7 @@ impl Runtime for FakeRuntime {
         Ok(crate::runtime::CachedImage {
             reference: reference.clone(),
             digest: format!("sha256:manifest-of-{reference}"),
-            os: "freebsd".to_owned(),
+            os: "linux".to_owned(),
             arch: "amd64".to_owned(),
             layers: 1,
         })
@@ -756,7 +732,7 @@ impl Runtime for FakeRuntime {
         Ok(crate::runtime::CachedImage {
             reference: name.clone(),
             digest: format!("sha256:manifest-of-{name}"),
-            os: "freebsd".to_owned(),
+            os: "linux".to_owned(),
             arch: "amd64".to_owned(),
             layers: 1,
         })
@@ -764,7 +740,8 @@ impl Runtime for FakeRuntime {
 
     async fn create(&self, spec: &ContainerSpec) -> Result<String> {
         let mut s = self.state();
-        if !s.images.contains(&spec.image) {
+        let is_pod = spec.annotations.get(ANNOTATION_VNET).map(String::as_str) == Some("new");
+        if !(is_pod && spec.image.is_empty()) && !s.images.contains(&spec.image) {
             return Err(api(
                 404,
                 format!("no such image: {}: image not known", spec.image),
@@ -788,7 +765,8 @@ impl Runtime for FakeRuntime {
                 exit_code: 0,
                 starts: 0,
                 started_at: 0,
-                jail: None,
+                cgroup: None,
+                oom_killed: false,
             },
         );
         Ok(id)
@@ -809,47 +787,34 @@ impl Runtime for FakeRuntime {
         if s.unstartable.contains(&c.spec.name) {
             return Err(api(500, "failed to start"));
         }
-        let jail = match c.spec.annotations.get(ANNOTATION_PARENT) {
+        let cgroup = match c.spec.annotations.get(ANNOTATION_PARENT) {
             Some(parent) => {
                 if !s.containers.get(parent).is_some_and(|p| p.running) {
-                    return Err(api(500, format!("parent jail {parent} is not running")));
+                    return Err(api(500, format!("parent pod {parent} is not running")));
                 }
-                if let Some(param) = beyond_parent(&s.containers[parent].spec, &c.spec) {
-                    let why = format!("creating jail: {param}: Operation not permitted");
-                    return Err(api(500, why));
-                }
-                let name = child_jail(parent, id);
-                self.sys.add_jail(&name, false);
-                let mut params = vec![
-                    ("allow.raw_sockets", "true"),
-                    ("allow.chflags", "true"),
-                    ("enforce_statfs", "1"),
-                    ("securelevel", "-1"),
-                ];
-                if !s.no_hook
-                    && let Some(hooked) = c.spec.annotations.get(ANNOTATION_JAIL)
-                {
-                    params.extend(hooked.split(' ').filter_map(|p| p.split_once('=')));
-                }
-                legion_sys::Sys::jail_set(self.sys.as_ref(), &name, &params)
-                    .expect("the jail exists");
-                name
+                let cg = cgroup_path(parent, id);
+                let limits = legion_sys::CgroupLimits {
+                    memory_max: c.spec.limits.memory_bytes,
+                    cpu_quota_us: c.spec.limits.cpu_quota_us,
+                    cpu_period_us: c.spec.limits.cpu_period_us,
+                    pids_max: c.spec.limits.pids_max,
+                    cpuset_cpus: c.spec.limits.cpuset_cpus.clone(),
+                };
+                legion_sys::Sys::cgroup_set_limits(self.sys.as_ref(), &cg, &limits)
+                    .map_err(|e| api(500, format!("setting cgroup limits: {e}")))?;
+                s.limits_at_start.insert(c.spec.name.clone(), limits);
+                Some(cg)
             }
             None => {
                 let vnet =
                     c.spec.annotations.get(ANNOTATION_VNET).map(String::as_str) == Some("new");
-                self.sys.add_jail(id, vnet && !ignore_vnet);
-                id.to_owned()
+                if vnet && !ignore_vnet {
+                    legion_sys::Sys::netns_create(self.sys.as_ref(), id)
+                        .map_err(|e| api(500, format!("creating pod netns: {e}")))?;
+                }
+                None
             }
         };
-        let rules = self
-            .sys
-            .rctl_rules()
-            .iter()
-            .filter(|r| r.jail == jail)
-            .map(ToString::to_string)
-            .collect();
-        s.rules_at_start.insert(c.spec.name.clone(), rules);
         let policy = self
             .sys
             .anchor(legion_net::policy::ANCHOR)
@@ -857,11 +822,12 @@ impl Runtime for FakeRuntime {
         s.policy_at_start.insert(c.spec.name.clone(), policy);
         let c = s.containers.get_mut(id).expect("exists");
         c.running = true;
+        c.oom_killed = false;
         c.starts += 1;
         c.started_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        c.jail = Some(jail);
+        c.cgroup = cgroup;
         let (name, argv) = (c.spec.name.clone(), c.spec.entrypoint.clone());
         let is_init = c.spec.labels.get(LABEL_ROLE).map(String::as_str) == Some("init");
         // A container given input runs as the plugin, and ends.
@@ -934,29 +900,26 @@ impl Runtime for FakeRuntime {
         // directory; a container made again under its name starts afresh.
         if let Some(c) = s.containers.remove(id) {
             s.logs.remove(&c.spec.name);
+            if let Some(cg) = &c.cgroup {
+                let _ = legion_sys::Sys::cgroup_remove(self.sys.as_ref(), cg);
+            }
         }
         Ok(())
     }
 
     async fn inspect(&self, id: &str) -> Result<ContainerInspect> {
         let c = self.get(id)?;
-        let jid = match (&c.jail, c.running) {
-            (Some(name), true) => legion_sys::Sys::jails(self.sys.as_ref())
-                .unwrap_or_default()
-                .into_iter()
-                .find(|j| &j.name == name)
-                .map_or(0, |j| j.jid),
-            _ => 0,
-        };
         Ok(ContainerInspect {
             id: id.to_owned(),
             name: c.spec.name.clone(),
             state: ContainerState {
                 status: c.state().into(),
                 running: c.running,
-                jid,
+                jid: 0,
                 exit_code: c.exit_code,
+                oom_killed: c.oom_killed,
                 started_at: c.started_at.to_string(),
+                cgroup: c.cgroup.clone(),
                 ..Default::default()
             },
             config: ContainerConfig {

@@ -285,6 +285,25 @@ pub struct ContainerSpec {
     pub mounts: Vec<Mount>,
     /// Seconds between the stop signal and killing it.
     pub stop_timeout: Option<u64>,
+    /// Resource limits enforced via Linux cgroups v2 and RLIMIT_NOFILE.
+    pub limits: ResourceLimits,
+}
+
+/// Container resource limits applied by the OCI runtime (cgroups v2 + rlimits).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Hard memory limit in bytes (`memory.max`).
+    pub memory_bytes: Option<u64>,
+    /// CPU quota in microseconds per `cpu_period_us` (`cpu.max`).
+    pub cpu_quota_us: Option<u64>,
+    /// CPU period in microseconds (defaults to 100_000 when quota is set).
+    pub cpu_period_us: Option<u64>,
+    /// Maximum number of processes/threads (`pids.max`).
+    pub pids_max: Option<u64>,
+    /// Open file descriptors limit (`RLIMIT_NOFILE`).
+    pub openfiles: Option<u64>,
+    /// Allowed CPUs list (`cpuset.cpus`, e.g. `"0-3,6"`).
+    pub cpuset_cpus: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +317,19 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub fn bind(source: &str, destination: &str, read_only: bool) -> Self {
+        Mount {
+            destination: destination.to_owned(),
+            kind: "bind".to_owned(),
+            source: source.to_owned(),
+            options: if read_only {
+                vec!["ro".to_owned()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
     pub fn nullfs(source: &str, destination: &str, read_only: bool) -> Self {
         Mount {
             destination: destination.to_owned(),
@@ -350,6 +382,8 @@ pub struct ContainerState {
     pub oom_killed: bool,
     pub started_at: String,
     pub finished_at: String,
+    /// Relative cgroup v2 path when running under cgroups v2.
+    pub cgroup: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

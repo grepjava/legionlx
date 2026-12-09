@@ -1998,8 +1998,8 @@ dependencies = [
  "legion-agent",
  "legion-api",
  "legion-build",
+ "legion-crun",
  "legion-image",
- "legion-jail",
  "legion-local",
  "legion-manager",
  "legion-net",
@@ -2094,8 +2094,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "legion-api",
+ "legion-crun",
  "legion-image",
- "legion-jail",
  "legion-local",
  "legion-runtime",
  "legion-sys",
@@ -2113,6 +2113,26 @@ dependencies = [
 [[package]]
 name = "legion-console"
 version = "0.3.0"
+
+[[package]]
+name = "legion-crun"
+version = "0.3.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "getrandom 0.3.4",
+ "legion-image",
+ "legion-runtime",
+ "legion-sys",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "legion-image"
@@ -2144,34 +2164,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "legion-jail"
-version = "0.3.0"
-dependencies = [
- "bytes",
- "futures",
- "getrandom 0.3.4",
- "legion-image",
- "legion-runtime",
- "legion-sys",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "legion-local"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
  "legion-api",
+ "legion-crun",
  "legion-image",
- "legion-jail",
  "legion-net",
  "legion-runtime",
  "legion-sys",
@@ -2361,9 +2361,9 @@ dependencies = [
 name = "legion-sys"
 version = "0.3.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]

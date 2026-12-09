@@ -1,12 +1,11 @@
-//! How a task's pod maps onto the runtime's containers (DESIGN.md §6.2): names,
-//! labels, container specs and rctl rules.
+//! How a task's pod maps onto the runtime's containers: names,
+//! labels, container specs, cgroup paths, and resource limits.
 
 use std::collections::BTreeMap;
 
-use crate::runtime::ContainerSpec;
+use crate::runtime::{ContainerSpec, ResourceLimits};
 use legion_api::security::{Allow, ENFORCE_STATFS, Security};
 use legion_api::service::{Container, PodSpec};
-use legion_sys::{RctlRule, Resource};
 
 use crate::control::Assignment;
 
@@ -19,8 +18,8 @@ pub const LABEL_CONTAINER: &str = "legion.container";
 
 pub const ANNOTATION_VNET: &str = "org.freebsd.jail.vnet";
 pub const ANNOTATION_PARENT: &str = "org.freebsd.parentJail";
-/// The jail parameters the runtime gives a container's jail when it makes
-/// it (see [`jail_params`]).
+/// Security parameters passed to the container runtime (mapped to Linux
+/// capabilities and namespace settings by `legion-crun`).
 pub const ANNOTATION_JAIL: &str = "legion.jail";
 pub(crate) const ANNOTATION_MLOCK: &str = "org.freebsd.jail.allow.mlock";
 const ANNOTATION_SYSV: [&str; 3] = [
@@ -55,7 +54,7 @@ impl Role {
     }
 }
 
-/// The runtime's name of a pod member: `<ns>_<task>` for the infra container,
+/// The runtime's name of a pod member: `<ns>_<task>` for the infra pod,
 /// `<ns>_<task>_<container>` for the others. `_` cannot occur in object
 /// names, so the forms cannot collide.
 pub fn container_name(a: &Assignment, container: Option<&str>) -> String {
@@ -81,13 +80,10 @@ fn labels(node: &str, a: &Assignment, role: Role, container: &str) -> BTreeMap<S
     .collect()
 }
 
-/// The infra container: an empty jail with its own VNET that the pod's
-/// containers run inside. A child jail may have only what its parent has,
-/// so it allows what any of the pod's containers asks for: raw sockets,
-/// chflags, mlock, SysV IPC (which those containers then share) and the
-/// lowest `enforce_statfs`. Each container still has its own profile, and
-/// the infra jail runs nothing that could use these. `securelevel` needs
-/// nothing: it stays the default, under which a child may have any.
+/// The pod infra spec: creates a Linux network namespace (`/run/netns/<id>`)
+/// shared by all of the pod's init and app containers. No container image is
+/// required by `legion-crun` (when `image` is empty, `CrunRuntime` creates
+/// only the named network namespace).
 pub fn infra_spec(node: &str, a: &Assignment, image: &str) -> ContainerSpec {
     let mut annotations = BTreeMap::from([(ANNOTATION_VNET.to_owned(), "new".to_owned())]);
     let allows = |x| {
@@ -123,8 +119,8 @@ pub fn infra_spec(node: &str, a: &Assignment, image: &str) -> ContainerSpec {
     ContainerSpec {
         name: container_name(a, None),
         image: image.to_owned(),
-        entrypoint: vec!["/bin/sleep".into()],
-        command: vec!["2147483647".into()],
+        entrypoint: Vec::new(),
+        command: Vec::new(),
         hostname: a.spec.hostname(),
         labels: labels(node, a, Role::Infra, ""),
         annotations,
@@ -133,7 +129,8 @@ pub fn infra_spec(node: &str, a: &Assignment, image: &str) -> ContainerSpec {
     }
 }
 
-/// A pod member running as a child jail of the infra container.
+/// A pod member running inside the pod's Linux network namespace with its own
+/// cgroup v2 resource limits and OCI security profile.
 pub fn container_spec(
     node: &str,
     a: &Assignment,
@@ -157,6 +154,7 @@ pub fn container_spec(
         labels: labels(node, a, role, &c.name),
         annotations: container_annotations(&c.security, infra_id),
         stop_timeout: Some(a.spec.pod.stop_grace_period.millis().div_ceil(1000)),
+        limits: resource_limits(c),
         ..Default::default()
     }
 }
@@ -178,40 +176,35 @@ fn container_annotations(s: &Security, infra_id: &str) -> BTreeMap<String, Strin
     annotations
 }
 
-/// The jail a pod member runs in: a child of the infra jail. The runtime
-/// names a container's jail after the container id.
-pub fn child_jail(infra_id: &str, container_id: &str) -> String {
-    format!("{infra_id}.{container_id}")
+/// Relative cgroups v2 path for a pod member (`legion/<infra>/<container>`),
+/// matching `legion_crun::cgroup_path(Some(infra_id), container_id)`.
+pub fn cgroup_path(infra_id: &str, container_id: &str) -> String {
+    format!("legion/{infra_id}/{container_id}")
 }
 
-/// rctl rules for a container's limits (DESIGN.md §6.3). They are set on the
-/// container's own jail, where they are enforced.
-pub fn rctl_rules(c: &Container, jail: &str) -> Vec<RctlRule> {
+/// Converts a container's API resource limits into OCI/cgroups v2
+/// [`ResourceLimits`].
+pub fn resource_limits(c: &Container) -> ResourceLimits {
     let l = &c.resources.limits;
-    let rule = |resource, amount| RctlRule {
-        jail: jail.to_owned(),
-        resource,
-        amount,
-    };
-    let mut rules = Vec::new();
-    if let Some(m) = l.memory {
-        rules.push(rule(Resource::MemoryUse, m.0));
+    let period = legion_sys::cgroup::DEFAULT_CPU_PERIOD_US;
+    let cpu_quota_us = l.cpu.map(|cpu| {
+        u64::from(cpu.millis())
+            .saturating_mul(period)
+            .div_ceil(1000)
+            .max(1)
+    });
+    ResourceLimits {
+        memory_bytes: l.memory.map(|m| m.0),
+        cpu_quota_us,
+        cpu_period_us: cpu_quota_us.map(|_| period),
+        pids_max: l.maxproc.map(u64::from),
+        openfiles: l.openfiles.map(u64::from),
+        cpuset_cpus: None,
     }
-    if let Some(cpu) = l.cpu {
-        // pcpu is a percentage of one CPU.
-        rules.push(rule(Resource::Pcpu, (cpu.millis() / 10).max(1)));
-    }
-    if let Some(n) = l.maxproc {
-        rules.push(rule(Resource::MaxProc, n.into()));
-    }
-    if let Some(n) = l.openfiles {
-        rules.push(rule(Resource::OpenFiles, n.into()));
-    }
-    rules
 }
 
-/// Pod features later phase-1 steps add (PHASE.md). A task using one is
-/// rejected rather than run without it.
+/// Pod features not yet supported. A task using one is rejected rather than
+/// run without it.
 pub fn unsupported(pod: &PodSpec) -> Option<String> {
     for c in pod.containers() {
         let probes = &c.probes;
@@ -238,7 +231,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jail_annotations() {
+    fn security_annotations() {
         let mut s = Security::default();
         let a = container_annotations(&s, "i");
         assert_eq!(
@@ -258,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_from_limits() {
+    fn resource_limits_from_container() {
         let c = Container {
             name: "web".into(),
             image: "web:1".into(),
@@ -273,7 +266,7 @@ mod tests {
                     cpu: Some(Cpu(1500)),
                     memory: Some(Bytes(512 << 20)),
                     maxproc: Some(64),
-                    openfiles: None,
+                    openfiles: Some(1024),
                 },
                 ..Default::default()
             },
@@ -284,17 +277,17 @@ mod tests {
             security: Default::default(),
             pull_policy: Default::default(),
         };
-        let rules: Vec<String> = rctl_rules(&c, "i.c")
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let limits = resource_limits(&c);
         assert_eq!(
-            rules,
-            [
-                "jail:i.c:memoryuse:sigkill=536870912/process",
-                "jail:i.c:pcpu:deny=150",
-                "jail:i.c:maxproc:deny=64",
-            ]
+            limits,
+            ResourceLimits {
+                memory_bytes: Some(536_870_912),
+                cpu_quota_us: Some(150_000),
+                cpu_period_us: Some(100_000),
+                pids_max: Some(64),
+                openfiles: Some(1024),
+                cpuset_cpus: None,
+            }
         );
     }
 }

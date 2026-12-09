@@ -263,7 +263,7 @@ fn platform_of(config: &ImageConfig) -> Platform {
             config.architecture.clone()
         },
         os: if config.os.is_empty() {
-            "freebsd".to_owned()
+            "linux".to_owned()
         } else {
             config.os.clone()
         },
@@ -312,7 +312,7 @@ impl Store {
             dir: dir.to_owned(),
             client,
             lock: tokio::sync::Mutex::new(()),
-            oses: vec!["freebsd"],
+            oses: vec!["linux"],
             keep_blobs: false,
             roots: None,
             tmp,

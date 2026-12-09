@@ -1,94 +1,18 @@
-//! The agent's metrics, for Prometheus: what each running container uses,
-//! read from rctl on its own jail (libpod's stats are zeros on FreeBSD;
-//! DESIGN.md §6.4). Needs `kern.racct.enable=1`, as limits do.
+//! The agent's metrics, for Prometheus and the autoscaler: what each running
+//! container uses, read from Linux cgroups v2 (`memory.current`, `cpu.stat`,
+//! `pids.current`, `memory.events`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use legion_api::dispatch::{NodeTelemetry, TaskUsage, VolumeTelemetry};
 use legion_api::metrics::Metrics;
-use legion_sys::{PoolIo, Sys};
+use legion_sys::{CgroupUsage, PoolIo, Sys};
 
 use crate::pod::{
     self, LABEL_CONTAINER, LABEL_NODE, LABEL_ROLE, LABEL_TASK, LABEL_TASK_NAME, Role,
 };
 use crate::runtime::Runtime;
-
-/// rctl resources reported, and as what.
-const USAGE: [(&str, &str, &str, bool); 12] = [
-    (
-        "cputime",
-        "legion_container_cpu_seconds_total",
-        "CPU time the container's processes have used.",
-        true,
-    ),
-    (
-        "pcpu",
-        "legion_container_cpu_percent",
-        "The container's CPU use, in percent of one CPU.",
-        false,
-    ),
-    (
-        "memoryuse",
-        "legion_container_memory_bytes",
-        "Resident memory of the container's processes, each page counted once.",
-        false,
-    ),
-    (
-        "vmemoryuse",
-        "legion_container_virtual_memory_bytes",
-        "Address space of the container's processes.",
-        false,
-    ),
-    (
-        "swapuse",
-        "legion_container_swap_bytes",
-        "Swap reserved by the container's processes.",
-        false,
-    ),
-    (
-        "maxproc",
-        "legion_container_processes",
-        "Processes in the container.",
-        false,
-    ),
-    (
-        "nthr",
-        "legion_container_threads",
-        "Threads in the container.",
-        false,
-    ),
-    (
-        "openfiles",
-        "legion_container_open_files",
-        "Files the container's processes hold open.",
-        false,
-    ),
-    (
-        "readbps",
-        "legion_container_read_bytes_per_second",
-        "Bytes the container reads from storage per second.",
-        false,
-    ),
-    (
-        "writebps",
-        "legion_container_write_bytes_per_second",
-        "Bytes the container writes to storage per second.",
-        false,
-    ),
-    (
-        "readiops",
-        "legion_container_read_operations_per_second",
-        "Storage reads per second.",
-        false,
-    ),
-    (
-        "writeiops",
-        "legion_container_write_operations_per_second",
-        "Storage writes per second.",
-        false,
-    ),
-];
 
 /// Reads an agent's metrics; cheap to clone.
 pub struct AgentMetrics<R> {
@@ -98,6 +22,8 @@ pub struct AgentMetrics<R> {
     pub(crate) zfs_root: Option<String>,
     /// The builder's, where a builder keeps build images and cache.
     pub(crate) build_root: Option<String>,
+    /// Previous `(timestamp, cpu_usage_usec, io_read_bytes, io_write_bytes)` sample per cgroup.
+    pub(crate) prev_cpu: Arc<Mutex<BTreeMap<String, (tokio::time::Instant, u64, u64, u64)>>>,
 }
 
 impl<R> Clone for AgentMetrics<R> {
@@ -108,6 +34,7 @@ impl<R> Clone for AgentMetrics<R> {
             node: self.node.clone(),
             zfs_root: self.zfs_root.clone(),
             build_root: self.build_root.clone(),
+            prev_cpu: self.prev_cpu.clone(),
         }
     }
 }
@@ -119,13 +46,20 @@ struct Running {
     namespace: String,
     task: String,
     container: String,
-    jail: String,
+    cgroup: String,
 }
 
-/// What rctl gave of a container, by resource.
-type Reading = Result<BTreeMap<String, u64>, String>;
+/// Sampled cgroup v2 usage plus derived CPU utilization and disk I/O rates.
+struct Sample {
+    usage: CgroupUsage,
+    cpu_percent: Option<f64>,
+    read_bps: Option<f64>,
+    write_bps: Option<f64>,
+}
 
-/// Running containers with what rctl gave of each, and the pods.
+type Reading = Result<Sample, String>;
+
+/// Running containers with what cgroups v2 gave of each, and the pods.
 struct Read {
     pods: usize,
     containers: Vec<(Running, Reading)>,
@@ -155,7 +89,7 @@ impl<R: Runtime> AgentMetrics<R> {
             .sample(&[], read.pods as f64);
         m.gauge(
             "legion_agent_containers",
-            "Containers of pods running on the node, the infra containers aside.",
+            "Containers of pods running on the node, the infra pods aside.",
         )
         .sample(&[], read.containers.len() as f64);
         let mut unread = 0;
@@ -164,41 +98,134 @@ impl<R: Runtime> AgentMetrics<R> {
             match u {
                 Ok(u) => usage.push((r, u)),
                 Err(e) => {
-                    tracing::debug!(task = %r.task, container = %r.container, "reading usage: {e}");
+                    tracing::debug!(task = %r.task, container = %r.container, "reading cgroup usage: {e}");
                     unread += 1;
                 }
             }
         }
         m.gauge(
             "legion_agent_usage_unread",
-            "Running containers whose usage rctl did not give (is kern.racct.enable set?).",
+            "Running containers whose cgroup v2 usage could not be read.",
         )
         .sample(&[], f64::from(unread));
-        for (key, name, help, counter) in USAGE {
-            let mut f = if counter {
-                m.counter(name, help)
-            } else {
-                m.gauge(name, help)
-            };
-            for (r, u) in &usage {
-                if let Some(v) = u.get(key) {
-                    f.sample(
-                        &[
-                            ("namespace", &r.namespace),
-                            ("task", &r.task),
-                            ("container", &r.container),
-                        ],
-                        *v as f64,
-                    );
-                }
+
+        let mut cpu_sec = m.counter(
+            "legion_container_cpu_seconds_total",
+            "CPU time the container's processes have used.",
+        );
+        for (r, s) in &usage {
+            cpu_sec.sample(
+                &[
+                    ("namespace", &r.namespace),
+                    ("task", &r.task),
+                    ("container", &r.container),
+                ],
+                s.usage.cpu_usage_usec as f64 / 1_000_000.0,
+            );
+        }
+
+        let mut cpu_pct = m.gauge(
+            "legion_container_cpu_percent",
+            "The container's CPU use, in percent of one CPU.",
+        );
+        for (r, s) in &usage {
+            if let Some(pct) = s.cpu_percent {
+                cpu_pct.sample(
+                    &[
+                        ("namespace", &r.namespace),
+                        ("task", &r.task),
+                        ("container", &r.container),
+                    ],
+                    pct,
+                );
             }
         }
+
+        let mut mem = m.gauge(
+            "legion_container_memory_bytes",
+            "Current memory usage of the container's cgroup in bytes.",
+        );
+        for (r, s) in &usage {
+            mem.sample(
+                &[
+                    ("namespace", &r.namespace),
+                    ("task", &r.task),
+                    ("container", &r.container),
+                ],
+                s.usage.memory_current as f64,
+            );
+        }
+
+        let mut procs = m.gauge(
+            "legion_container_processes",
+            "Processes and threads in the container.",
+        );
+        for (r, s) in &usage {
+            procs.sample(
+                &[
+                    ("namespace", &r.namespace),
+                    ("task", &r.task),
+                    ("container", &r.container),
+                ],
+                s.usage.pids_current as f64,
+            );
+        }
+
+        let mut ooms = m.counter(
+            "legion_container_oom_kills_total",
+            "Number of OOM kills recorded in the container's cgroup.",
+        );
+        for (r, s) in &usage {
+            ooms.sample(
+                &[
+                    ("namespace", &r.namespace),
+                    ("task", &r.task),
+                    ("container", &r.container),
+                ],
+                s.usage.oom_kill as f64,
+            );
+        }
+
+        let mut read_bps = m.gauge(
+            "legion_container_read_bytes_per_second",
+            "Container block device bytes read per second.",
+        );
+        for (r, s) in &usage {
+            if let Some(bps) = s.read_bps {
+                read_bps.sample(
+                    &[
+                        ("namespace", &r.namespace),
+                        ("task", &r.task),
+                        ("container", &r.container),
+                    ],
+                    bps,
+                );
+            }
+        }
+
+        let mut write_bps = m.gauge(
+            "legion_container_write_bytes_per_second",
+            "Container block device bytes written per second.",
+        );
+        for (r, s) in &usage {
+            if let Some(bps) = s.write_bps {
+                write_bps.sample(
+                    &[
+                        ("namespace", &r.namespace),
+                        ("task", &r.task),
+                        ("container", &r.container),
+                    ],
+                    bps,
+                );
+            }
+        }
+
         m
     }
 
     /// What each running task's app containers use together, by
-    /// `namespace/task`, for the autoscaler. A task with a container rctl
-    /// gave nothing for is left out.
+    /// `namespace/task`, for the autoscaler. A task with a container whose
+    /// cgroup could not be read is left out.
     pub async fn tasks(&self) -> Vec<(String, TaskUsage)> {
         let Ok(read) = self.read().await else {
             return Vec::new();
@@ -212,9 +239,9 @@ impl<R: Runtime> AgentMetrics<R> {
                 .entry(format!("{}/{}", r.namespace, r.task))
                 .or_insert(Some(TaskUsage::default()));
             match (entry.as_mut(), u) {
-                (Some(t), Ok(u)) => {
-                    t.cpu += u.get("pcpu").copied().unwrap_or(0) as f64;
-                    t.memory += u.get("memoryuse").copied().unwrap_or(0);
+                (Some(t), Ok(s)) => {
+                    t.cpu += s.cpu_percent.unwrap_or(0.0);
+                    t.memory += s.usage.memory_current;
                 }
                 _ => *entry = None,
             }
@@ -251,10 +278,14 @@ impl<R: Runtime> AgentMetrics<R> {
                 .as_deref()
                 .and_then(|r| r.split('/').next())
                 .and_then(|pool| sys.zfs_pool_io(pool).ok());
-            let load = sys
-                .sysctl_get("vm.loadavg")
+            let load = std::fs::read_to_string("/proc/loadavg")
                 .ok()
                 .and_then(|l| legion_api::dispatch::parse_loadavg(&l))
+                .or_else(|| {
+                    sys.sysctl_get("vm.loadavg")
+                        .ok()
+                        .and_then(|l| legion_api::dispatch::parse_loadavg(&l))
+                })
                 .unwrap_or_default();
             (spaces, build, (net, io, load))
         })
@@ -281,8 +312,6 @@ impl<R: Runtime> AgentMetrics<R> {
             }
             None => (0, 0),
         };
-        // The same for the pool's bytes and operations: no rate before a
-        // second reading, or over too short an interval to mean anything.
         let [zfs_read_bps, zfs_write_bps, zfs_read_iops, zfs_write_iops] = match io {
             Some(io) => {
                 let rates = pool_io_rates(*prev_io, now, io);
@@ -298,15 +327,17 @@ impl<R: Runtime> AgentMetrics<R> {
         if let Some(root) = self.zfs_root.as_deref() {
             let root = root.trim_end_matches('/');
             let vol_prefix = format!("{root}/volumes/");
-            let (images, jails) = (format!("{root}/images"), format!("{root}/jails"));
+            let images = format!("{root}/images");
+            let containers = format!("{root}/containers");
+            let jails = format!("{root}/jails");
             for ds in spaces {
                 if ds.name == root {
                     zfs_used_bytes = ds.used;
                     zfs_avail_bytes = ds.avail;
                 } else if ds.name == images {
                     images_bytes = ds.used;
-                } else if ds.name == jails {
-                    jails_bytes = ds.used;
+                } else if ds.name == containers || ds.name == jails {
+                    jails_bytes = jails_bytes.saturating_add(ds.used);
                 } else if let Some(rest) = ds.name.strip_prefix(&vol_prefix)
                     && let Some((ns, vol)) = rest.split_once('/')
                     && !vol.contains('/')
@@ -362,33 +393,72 @@ impl<R: Runtime> AgentMetrics<R> {
                     namespace: namespace.to_owned(),
                     task: task.to_owned(),
                     container: c.labels.get(LABEL_CONTAINER)?.clone(),
-                    jail: pod::child_jail(infra, &c.id),
+                    cgroup: pod::cgroup_path(infra, &c.id),
                 })
             })
             .collect();
-        let jails: Vec<String> = running.iter().map(|r| r.jail.clone()).collect();
-        let usage = crate::task::blocking(&self.sys, move |sys| {
-            // rctl's memoryuse counts shared pages once per process: the
-            // container's memory is counted instead, when it can be.
-            let memory = sys.jail_memory(&jails).unwrap_or_else(|e| {
-                tracing::debug!("counting containers' memory: {e}");
-                BTreeMap::new()
-            });
-            jails
+        let cgroups: Vec<String> = running.iter().map(|r| r.cgroup.clone()).collect();
+        let raw = crate::task::blocking(&self.sys, move |sys| {
+            cgroups
                 .iter()
-                .map(|j| {
-                    let mut u = sys.rctl_usage(j).map_err(|e| e.to_string())?;
-                    if let Some(m) = memory.get(j) {
-                        u.insert("memoryuse".into(), m.bytes);
-                    }
-                    Ok(u)
-                })
+                .map(|cg| sys.cgroup_usage(cg).map_err(|e| e.to_string()))
                 .collect::<Vec<_>>()
         })
         .await;
+
+        let now = tokio::time::Instant::now();
+        let mut prev = self.prev_cpu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = std::collections::BTreeSet::new();
+        let containers = running
+            .into_iter()
+            .zip(raw)
+            .map(|(r, res)| {
+                active.insert(r.cgroup.clone());
+                let sample = res.map(|usage| {
+                    let (cpu_percent, read_bps, write_bps) =
+                        if let Some(&(at, prev_us, prev_r, prev_w)) = prev.get(&r.cgroup) {
+                            let secs = now.duration_since(at).as_secs_f64();
+                            if secs >= 0.02 {
+                                let cpu = (usage.cpu_usage_usec >= prev_us).then(|| {
+                                    ((usage.cpu_usage_usec - prev_us) as f64 / (secs * 1_000_000.0))
+                                        * 100.0
+                                });
+                                let rb = (usage.io_read_bytes >= prev_r)
+                                    .then(|| (usage.io_read_bytes - prev_r) as f64 / secs);
+                                let wb = (usage.io_write_bytes >= prev_w)
+                                    .then(|| (usage.io_write_bytes - prev_w) as f64 / secs);
+                                (cpu, rb, wb)
+                            } else {
+                                (None, None, None)
+                            }
+                        } else {
+                            (None, None, None)
+                        };
+                    prev.insert(
+                        r.cgroup.clone(),
+                        (
+                            now,
+                            usage.cpu_usage_usec,
+                            usage.io_read_bytes,
+                            usage.io_write_bytes,
+                        ),
+                    );
+                    Sample {
+                        usage,
+                        cpu_percent,
+                        read_bps,
+                        write_bps,
+                    }
+                });
+                (r, sample)
+            })
+            .collect();
+        prev.retain(|cg, _| active.contains(cg));
+        drop(prev);
+
         Ok(Read {
             pods: infra.len(),
-            containers: running.into_iter().zip(usage).collect(),
+            containers,
         })
     }
 }
@@ -421,7 +491,6 @@ fn pool_io_rates(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-
     use std::time::Duration;
 
     use legion_sys::{FakeSys, PoolIo};
@@ -434,7 +503,7 @@ mod tests {
         let sys = Arc::new(FakeSys::new());
         sys.set_dataset_space("tank/legion", 70, 30);
         sys.set_dataset_space("tank/legion/images", 40, 30);
-        sys.set_dataset_space("tank/legion/jails", 10, 30);
+        sys.set_dataset_space("tank/legion/containers", 10, 30);
         sys.set_dataset_space("tank/legion/volumes/shop/data", 20, 5);
         sys.set_dataset_space("tank/legion-local", 15, 30);
         sys.set_dataset_space("tank/legion-local/layers", 15, 30);
@@ -444,6 +513,7 @@ mod tests {
             node: "n1".to_owned(),
             zfs_root: Some("tank/legion".to_owned()),
             build_root: Some("tank/legion-local".to_owned()),
+            prev_cpu: Default::default(),
         };
         let t = metrics.node_telemetry(&mut None, &mut None).await;
         assert_eq!((t.zfs_used_bytes, t.zfs_avail_bytes), (70, 30));
@@ -472,21 +542,17 @@ mod tests {
         };
         let at = tokio::time::Instant::now();
         let before = io(1000, 2000, 10, 20);
-        // The first reading has nothing to compare with.
         assert_eq!(pool_io_rates(None, at, before), [0; 4]);
         let later = at + Duration::from_secs(2);
         assert_eq!(
             pool_io_rates(Some((at, before)), later, io(5000, 8000, 30, 60)),
             [2000, 3000, 10, 20]
         );
-        // Too short an interval says nothing.
         let soon = at + Duration::from_millis(10);
         assert_eq!(
             pool_io_rates(Some((at, before)), soon, io(5000, 8000, 30, 60)),
             [0; 4]
         );
-        // Counters that went back (a pool imported again) give 0, not a
-        // wrapped number.
         assert_eq!(
             pool_io_rates(Some((at, before)), later, io(10, 10, 1, 1)),
             [0; 4]
@@ -509,13 +575,13 @@ mod tests {
             node: "n1".to_owned(),
             zfs_root: Some("tank/legion".to_owned()),
             build_root: None,
+            prev_cpu: Default::default(),
         };
         let mut prev_io = None;
         let t = metrics.node_telemetry(&mut None, &mut prev_io).await;
         assert_eq!(t.zfs_read_bps, 0, "no rate from one reading");
         assert_eq!(prev_io.map(|(_, io)| io.read_bytes), Some(1000));
 
-        // A pool sysctl does not know gives no reading and no rates.
         let other = AgentMetrics {
             zfs_root: Some("gone/legion".to_owned()),
             ..metrics.clone()

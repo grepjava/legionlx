@@ -1,7 +1,7 @@
-//! The node's host as its agent reads it for the managers: FreeBSD's
-//! release, the kernel, how and when it booted, and its ZFS pools' health
+//! The node's host as its agent reads it for the managers: Linux OS release,
+//! kernel version, boot mode and boot time, and ZFS pools' health
 //! (`zpool status -j`, OpenZFS 2.3 and later), sent with heartbeats for the
-//! leader to write into the Node when it changes (CONSOLE.md, phase 8).
+//! leader to write into the Node when it changes.
 //! The pools' scrubs are started here too, when the Node schedules them.
 
 use legion_api::node::{HostFacts, HostReport, Pool, PoolScan};
@@ -16,38 +16,62 @@ pub fn read(sys: &dyn Sys) -> HostReport {
             .ok()
             .map(|s| s.trim().to_owned())
     };
-    let host = run("freebsd-version", &["-u"]).map(|release| HostFacts {
-        release,
-        kernel: run("freebsd-version", &["-k"]).unwrap_or_default(),
-        boot: sys
-            .sysctl_get("machdep.bootmethod")
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
-        booted_ms: sys
-            .sysctl_get("kern.boottime")
+    let kernel = run("uname", &["-r"]).unwrap_or_default();
+    let release = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| parse_os_release(&s))
+        .unwrap_or_else(|| kernel.clone());
+    let host = if !release.is_empty() || !kernel.is_empty() {
+        let boot = if std::path::Path::new("/sys/firmware/efi").exists() {
+            "UEFI".to_owned()
+        } else {
+            "BIOS".to_owned()
+        };
+        let booted_ms = std::fs::read_to_string("/proc/stat")
             .ok()
-            .and_then(|b| boottime_ms(&b))
-            .unwrap_or_default(),
-    });
+            .and_then(|s| parse_proc_stat_btime(&s))
+            .unwrap_or_default();
+        Some(HostFacts {
+            release,
+            kernel,
+            boot,
+            booted_ms,
+        })
+    } else {
+        None
+    };
     let pools = run("zpool", &["status", "-j", "-p", "--json-int"])
         .map(|j| pools(&j))
         .unwrap_or_default();
     HostReport { host, pools }
 }
 
-/// `kern.boottime` (`{ sec = 1795035876, usec = 50383 } Thu Nov 19 …`) in
-/// milliseconds since the epoch.
-pub fn boottime_ms(raw: &str) -> Option<i64> {
-    let field = |name: &str| -> Option<i64> {
-        let at = raw.find(&format!("{name} = "))? + name.len() + 3;
-        raw[at..]
-            .split(|c: char| !c.is_ascii_digit())
-            .next()?
-            .parse()
-            .ok()
-    };
-    Some(field("sec")? * 1000 + field("usec").unwrap_or(0) / 1000)
+/// Parses `PRETTY_NAME` (falling back to `NAME`) from `/etc/os-release`.
+pub fn parse_os_release(raw: &str) -> Option<String> {
+    let mut name = None;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+            return Some(val.trim_matches('"').trim_matches('\'').to_owned());
+        }
+        if let Some(val) = line.strip_prefix("NAME=") {
+            name = Some(val.trim_matches('"').trim_matches('\'').to_owned());
+        }
+    }
+    name
+}
+
+/// Parses `btime <unix_secs>` from Linux `/proc/stat` into milliseconds since
+/// the epoch.
+pub fn parse_proc_stat_btime(raw: &str) -> Option<i64> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("btime") {
+            let secs: i64 = parts.next()?.parse().ok()?;
+            return Some(secs * 1000);
+        }
+    }
+    None
 }
 
 /// A number from `zpool status -j`, given as one or, without
@@ -138,7 +162,6 @@ pub fn due(pools: &[Pool], days: u32, now_ms: i64) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// As the Ryzen's OpenZFS 2.4 wrote it, a mirror's side offline.
     const STATUS: &str = r#"{"output_version":{"command":"zpool status","vers_major":0,"vers_minor":1},
       "pools":{
         "zroot":{"name":"zroot","state":"ONLINE",
@@ -146,7 +169,7 @@ mod tests {
           "vdevs":{"zroot":{"name":"zroot","vdev_type":"root","state":"ONLINE",
             "alloc_space":54541230080,"total_space":253403070464,
             "read_errors":0,"write_errors":0,"checksum_errors":0,
-            "vdevs":{"ada0p4":{"name":"ada0p4","vdev_type":"disk","state":"ONLINE",
+            "vdevs":{"nvme0n1p3":{"name":"nvme0n1p3","vdev_type":"disk","state":"ONLINE",
               "read_errors":0,"write_errors":0,"checksum_errors":0}}}},
           "error_count":0},
         "tank":{"name":"tank","state":"DEGRADED",
@@ -182,8 +205,6 @@ mod tests {
         assert!(zroot.healthy());
         assert_eq!(zroot.scrubbed_ms(), Some(1_794_226_751_000));
         assert_eq!(zroot.percent_used(), 21);
-        // In steps of a hundredth of the pool: a write within one changes
-        // nothing.
         assert_eq!(zroot.alloc_bytes % (253_403_070_464 / 100), 0);
     }
 
@@ -194,12 +215,16 @@ mod tests {
     }
 
     #[test]
-    fn the_boot_time_is_read_to_the_millisecond() {
+    fn parses_linux_os_release_and_btime() {
         assert_eq!(
-            boottime_ms("{ sec = 1795035876, usec = 50383 } Thu Nov 19 05:04:36 2026"),
-            Some(1_795_035_876_050)
+            parse_os_release("NAME=Fedora\nPRETTY_NAME=\"Fedora Linux 45\"\n"),
+            Some("Fedora Linux 45".to_owned())
         );
-        assert_eq!(boottime_ms("nonsense"), None);
+        assert_eq!(
+            parse_proc_stat_btime("cpu 1 2 3\nbtime 1795035876\nprocesses 42\n"),
+            Some(1_795_035_876_000)
+        );
+        assert_eq!(parse_proc_stat_btime("nonsense"), None);
     }
 
     #[test]
@@ -207,7 +232,6 @@ mod tests {
         let p = pools(STATUS);
         let day = 86_400_000i64;
         let scrubbed = 1_794_226_751_000;
-        // tank is degraded: a scrub would only slow it while short a side.
         assert_eq!(due(&p, 30, scrubbed + 29 * day), Vec::<String>::new());
         assert_eq!(due(&p, 30, scrubbed + 30 * day), ["zroot"]);
         let mut running = p.clone();

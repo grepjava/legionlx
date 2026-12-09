@@ -393,7 +393,7 @@ async fn publish_pushes_the_index_only_when_every_host_succeeds() {
     .unwrap();
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let platform = format!("freebsd/{}", legion_build::oci::arch());
+    let platform = format!("linux/{}", legion_build::oci::arch());
     let target = format!("{host}/app:1");
     let record = tmp.path().join("release.json");
     let publish = |hosts: Vec<String>| {
@@ -419,19 +419,19 @@ async fn publish_pushes_the_index_only_when_every_host_succeeds() {
     // A host fails, the other does not: the target's tag is not touched.
     let out = publish(vec![
         format!("{platform}=one"),
-        "freebsd/riscv64=broken".to_owned(),
+        "linux/riscv64=broken".to_owned(),
     ])
     .await
     .unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("nothing published"), "{err}");
-    assert!(err.contains("freebsd/riscv64"), "{err}");
+    assert!(err.contains("linux/riscv64"), "{err}");
     assert!(!tagged("1"), "a partial release under the final tag");
     assert!(!record.exists());
 
     // A host of another platform than it was named for.
-    let out = publish(vec!["freebsd/riscv64=one".to_owned()])
+    let out = publish(vec!["linux/riscv64=one".to_owned()])
         .await
         .unwrap();
     assert!(!out.status.success());

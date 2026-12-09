@@ -19,13 +19,10 @@ pub mod cgroup;
 pub mod check;
 mod fake;
 pub mod live;
-mod memory;
-pub mod pffix;
 mod shell;
 
 pub use cgroup::{CgroupLimits, CgroupUsage};
 pub use fake::{FakeSys, FakeWireGuard};
-pub use memory::JailMemory;
 pub use shell::{CommandOutput, Host, Runner, Shell};
 
 #[derive(Debug, thiserror::Error)]
@@ -160,9 +157,6 @@ pub trait Sys: Send + Sync {
     fn rctl_remove_jail(&self, jail: &str) -> Result<()>;
     /// Current usage by resource (`memoryuse`, `pcpu`, `maxproc`, ...).
     fn rctl_usage(&self, jail: &str) -> Result<BTreeMap<String, u64>>;
-    /// The memory of each of these jails' processes, every page counted
-    /// once (see [`JailMemory`]); a jail with none running has none.
-    fn jail_memory(&self, jails: &[String]) -> Result<BTreeMap<String, JailMemory>>;
     /// Kills a process (`SIGKILL`); one already gone is fine.
     fn kill(&self, pid: u32) -> Result<()>;
 
@@ -754,7 +748,7 @@ pub enum Resource {
     /// one going past it is killed (rctl reads resident memory about once
     /// a second, as the agent does). rctl sums the jail's processes
     /// counting shared pages once for each, so the jail's total is the
-    /// agent's to keep ([`Sys::jail_memory`]); no process can use more
+    /// cgroup's to keep; no process can use more
     /// than its jail, so this never kills one the total would spare.
     /// (`deny` would page the process out instead, which rctl(8) warns
     /// can thrash.)

@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::{
     Carp, CarpState, CgroupLimits, CgroupUsage, Dataset, DatasetSpace, Destination, Epair, Error,
-    IfConfig, Ipv6Net, IscsiSession, Jail, JailMemory, KldState, PfConn, PfState, PoolIo,
+    IfConfig, Ipv6Net, IscsiSession, Jail, KldState, PfConn, PfState, PoolIo,
     RctlRule, Result, Sys, WgPeer,
 };
 
@@ -139,7 +139,6 @@ struct State {
     /// Anchors whose loads fail until told otherwise.
     broken_anchors: BTreeSet<String>,
     /// What jails' processes use, as set.
-    memory: BTreeMap<String, JailMemory>,
     kills: Vec<u32>,
     /// Named Linux network namespaces.
     netns: BTreeSet<String>,
@@ -149,6 +148,8 @@ struct State {
     cgroup_limits: BTreeMap<String, CgroupLimits>,
     /// Cgroup v2 usage counters per cgroup path.
     cgroup_usage: BTreeMap<String, CgroupUsage>,
+    /// Simulated CPU rate `(since, base_usec, percent)` for `cgroup_usage`.
+    cgroup_cpu_rates: BTreeMap<String, (std::time::Instant, u64, u64)>,
     /// nftables scripts applied via `nft_apply`.
     nft_scripts: Vec<String>,
     /// nftables tables by `(family, table)`.
@@ -213,11 +214,33 @@ impl FakeSys {
     }
 
     pub fn set_cgroup_usage(&self, cgroup: &str, usage: CgroupUsage) {
-        self.state().cgroup_usage.insert(cgroup.to_owned(), usage);
+        let mut s = self.state();
+        s.cgroup_cpu_rates.remove(cgroup);
+        s.cgroup_usage.insert(cgroup.to_owned(), usage);
+    }
+
+    /// Simulates a constant CPU utilization rate (`percent` of one CPU) for
+    /// `cgroup`, advancing `cpu_usage_usec` proportionally with elapsed time.
+    pub fn set_cgroup_cpu_percent(&self, cgroup: &str, percent: u64, memory_current: u64) {
+        let mut s = self.state();
+        let prev_rate = s.cgroup_cpu_rates.get(cgroup).copied();
+        let cur = s.cgroup_usage.entry(cgroup.to_owned()).or_default();
+        if let Some((since, base, prev_pct)) = prev_rate {
+            let elapsed_us = since.elapsed().as_micros() as u64;
+            cur.cpu_usage_usec = base.saturating_add(elapsed_us.saturating_mul(prev_pct) / 100);
+        }
+        cur.memory_current = memory_current;
+        let base = cur.cpu_usage_usec;
+        s.cgroup_cpu_rates
+            .insert(cgroup.to_owned(), (std::time::Instant::now(), base, percent));
     }
 
     pub fn cgroup_limits(&self, cgroup: &str) -> Option<CgroupLimits> {
         self.state().cgroup_limits.get(cgroup).cloned()
+    }
+
+    pub fn all_cgroup_limits(&self) -> BTreeMap<String, CgroupLimits> {
+        self.state().cgroup_limits.clone()
     }
 
     pub fn nft_scripts(&self) -> Vec<String> {
@@ -408,12 +431,6 @@ must destroy them to overwrite it"
         if let Some(c) = self.state().carp.get_mut(&(interface.to_owned(), vhid)) {
             c.1 = state;
         }
-    }
-
-    /// Sets what [`Sys::jail_memory`] reports for a jail; without it,
-    /// what [`FakeSys::set_usage`] gave as `memoryuse`.
-    pub fn set_memory(&self, jail: &str, memory: JailMemory) {
-        self.state().memory.insert(jail.to_owned(), memory);
     }
 
     /// The processes killed so far, in order.
@@ -864,7 +881,7 @@ impl Sys for FakeSys {
 
     fn addr_policy_add(&self, jail: &str, policies: &[(Ipv6Net, u32, u32)]) -> Result<()> {
         let mut s = self.state();
-        if s.jails.get(jail).is_none_or(|j| j.vnet != "new") {
+        if !s.netns.contains(jail) && s.jails.get(jail).is_none_or(|j| j.vnet != "new") {
             return Err(fail("ip6addrctl", format!("{jail}: not a VNET jail")));
         }
         s.addr_policies
@@ -1234,28 +1251,6 @@ impl Sys for FakeSys {
 
     fn rctl_usage(&self, jail: &str) -> Result<BTreeMap<String, u64>> {
         Ok(self.state().usage.get(jail).cloned().unwrap_or_default())
-    }
-
-    fn jail_memory(&self, jails: &[String]) -> Result<BTreeMap<String, JailMemory>> {
-        let s = self.state();
-        let rctl = |j: &str| JailMemory {
-            bytes: s
-                .usage
-                .get(j)
-                .and_then(|u| u.get("memoryuse"))
-                .copied()
-                .unwrap_or(0),
-            largest: None,
-        };
-        Ok(jails
-            .iter()
-            .map(|j| {
-                (
-                    j.clone(),
-                    s.memory.get(j).copied().unwrap_or_else(|| rctl(j)),
-                )
-            })
-            .collect())
     }
 
     fn kill(&self, pid: u32) -> Result<()> {
@@ -2352,6 +2347,7 @@ impl Sys for FakeSys {
         }
         s.routes.remove(&Some(name.to_owned()));
         s.interface_routes.remove(&Some(name.to_owned()));
+        s.addr_policies.remove(name);
         Ok(())
     }
 
@@ -2384,14 +2380,23 @@ impl Sys for FakeSys {
 
     fn cgroup_usage(&self, cgroup: &str) -> Result<CgroupUsage> {
         let s = self.state();
-        s.cgroup_usage
+        let mut usage = s
+            .cgroup_usage
             .get(cgroup)
             .copied()
-            .ok_or_else(|| Error::NotFound(format!("cgroup {cgroup}")))
+            .ok_or_else(|| Error::NotFound(format!("cgroup {cgroup}")))?;
+        if let Some((since, base, pct)) = s.cgroup_cpu_rates.get(cgroup).copied() {
+            let elapsed_us = since.elapsed().as_micros() as u64;
+            usage.cpu_usage_usec = base.saturating_add(elapsed_us.saturating_mul(pct) / 100);
+        }
+        Ok(usage)
     }
 
     fn cgroup_set_limits(&self, cgroup: &str, limits: &CgroupLimits) -> Result<()> {
         let mut s = self.state();
+        if s.failing.remove("cgroup") {
+            return Err(fail("cgroup", "failed (fake)"));
+        }
         s.cgroup_limits.insert(cgroup.to_owned(), limits.clone());
         s.cgroup_usage.entry(cgroup.to_owned()).or_default();
         Ok(())
@@ -2401,6 +2406,7 @@ impl Sys for FakeSys {
         let mut s = self.state();
         s.cgroup_limits.remove(cgroup);
         s.cgroup_usage.remove(cgroup);
+        s.cgroup_cpu_rates.remove(cgroup);
         Ok(())
     }
 

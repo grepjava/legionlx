@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use legion_build::build::{BuildBackend, BuildOptions, build};
 use legion_build::registry::{Client, sha256};
-use legion_build::runtime::{Config, JailRuntime};
+use legion_build::runtime::{Config, CrunRuntime, DEFAULT_OCI_RUNTIME};
 use legion_build::store::Store;
 use legion_build::sys::FakeSys;
 use serde_json::{Value, json};
@@ -88,13 +88,14 @@ async fn built(case: &Path, tmp: &Path, jobs: usize) -> Result<Value, String> {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )

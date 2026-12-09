@@ -13,7 +13,7 @@ use legion_build::init::{InitOptions, Template, detect_app_name};
 use legion_build::layer::Compression;
 use legion_build::record::Record;
 use legion_build::registry::Client;
-use legion_build::runtime::{Config, JailRuntime};
+use legion_build::runtime::{Config, CrunRuntime};
 use legion_build::store::Store;
 use legion_build::sys::{Shell, Sys};
 use legion_build::{Reference, shim};
@@ -22,7 +22,7 @@ use legion_build::{Reference, shim};
 #[command(
     name = "legion local",
     version = env!("CARGO_PKG_VERSION"),
-    about = "Build, test, and publish FreeBSD jail OCI images for Legion"
+    about = "Build, test, and publish Linux OCI container images for Legion"
 )]
 pub struct Cli {
     /// Directory where the local mode keeps images and container state
@@ -80,6 +80,16 @@ pub struct Cli {
     )]
     pub cluster_registry: Option<String>,
 
+    /// OCI container runtime executable (`crun` by default; `runc` is also compatible)
+    #[arg(
+        long,
+        env = "LEGION_OCI_RUNTIME",
+        global = true,
+        default_value = "crun",
+        value_name = "PATH"
+    )]
+    pub oci_runtime: PathBuf,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -112,7 +122,7 @@ pub enum Commands {
     /// Build a FreeBSD OCI image from a Containerfile
     Build(BuildArgs),
 
-    /// Run and test an image locally in a FreeBSD jail matching Legion's runtime
+    /// Run and test an image locally in a container matching Legion's runtime
     Run {
         /// Remove the container and its rootfs when it exits
         #[arg(long)]
@@ -405,18 +415,6 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
 
-        /// Put this right on the host, rather than only check it
-        #[arg(long, value_parser = ["pf"])]
-        fix: Option<String>,
-
-        /// With --fix: change it without asking
-        #[arg(long, short)]
-        yes: bool,
-
-        /// With --fix pf: the file to change
-        #[arg(long, default_value = "/etc/pf.conf")]
-        pf_conf: String,
-
         /// Only what these need [default: all of them]
         #[arg(
             long = "for",
@@ -561,9 +559,9 @@ pub enum Commands {
         id: String,
     },
 
-    /// Internal supervisor shim for jails
-    #[command(name = "jail-shim", hide = true)]
-    JailShim {
+    /// Internal supervisor shim for containers
+    #[command(name = "crun-shim", hide = true)]
+    CrunShim {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -752,7 +750,7 @@ fn resolve_zfs_root(cli: &Cli, sys: &dyn Sys) -> Option<String> {
     if let Some(ds) = &cli.zfs_root {
         return Some(ds.clone());
     }
-    #[cfg(target_os = "freebsd")]
+    #[cfg(target_os = "linux")]
     if unsafe { libc::geteuid() } == 0 && legion_build::sys::zfs_available() {
         // Auto-detect the top-level pool (typically `zroot`)
         if let Ok(list) = sys.zfs_list("zroot")
@@ -908,7 +906,7 @@ fn on_exit(cli: &Cli, id: &str, rm: bool) -> Result<()> {
 
 /// The state directory's store and runtime. Both need to write there, even
 /// to read: a user's own directory is fine, another's is not.
-fn open_context(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
+fn open_context(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, CrunRuntime)> {
     open_state(cli).map_err(|e| {
         let io = match e.downcast_ref::<legion_build::Error>() {
             Some(legion_build::Error::Io(io)) => Some(io),
@@ -961,13 +959,13 @@ fn build_registry_client(cli: &Cli) -> Result<Client> {
     Ok(client)
 }
 
-fn open_state(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
+fn open_state(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, CrunRuntime)> {
     let sys: Arc<dyn Sys> = Arc::new(Shell::new());
     let state_dir = cli.state_dir.clone().unwrap_or_else(default_state_dir);
     let zfs_root = resolve_zfs_root(cli, &*sys);
     move_jailers_state(cli, &*sys, zfs_root.as_deref())?;
     let images_zfs = zfs_root.as_ref().map(|r| format!("{r}/images"));
-    let jails_zfs = zfs_root.as_ref().map(|r| format!("{r}/jails"));
+    let containers_zfs = zfs_root.as_ref().map(|r| format!("{r}/containers"));
 
     let client = build_registry_client(cli)?;
 
@@ -979,13 +977,14 @@ fn open_state(cli: &Cli) -> Result<(Arc<dyn Sys>, Arc<Store>, JailRuntime)> {
         client,
     )?);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("legion"));
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys.clone(),
         store.clone(),
         Config {
             state_dir: state_dir.join("containers"),
-            dataset: jails_zfs,
-            shim: vec![exe.into_os_string(), OsString::from("jail-shim")],
+            dataset: containers_zfs,
+            shim: vec![exe.into_os_string(), OsString::from("crun-shim")],
+            oci_runtime: cli.oci_runtime.clone(),
             // The store is the builds' too, and its cache's.
             prune_images: false,
         },
@@ -1202,6 +1201,16 @@ pub struct BuildCli {
     #[arg(long, global = true, value_name = "HOST:PORT")]
     pub cluster_registry: Option<String>,
 
+    /// OCI container runtime executable (`crun` by default; `runc` is also compatible)
+    #[arg(
+        long,
+        env = "LEGION_OCI_RUNTIME",
+        global = true,
+        default_value = "crun",
+        value_name = "PATH"
+    )]
+    pub oci_runtime: PathBuf,
+
     #[command(flatten)]
     pub build: BuildArgs,
 }
@@ -1215,6 +1224,7 @@ pub async fn run_build(args: BuildCli) -> Result<()> {
         plain_http: args.plain_http,
         ca_cert: args.ca_cert,
         cluster_registry: args.cluster_registry,
+        oci_runtime: args.oci_runtime,
         command: Commands::Images,
     };
     if args.kind.is_some() && jail_flags_given(&args.build) {
@@ -1259,7 +1269,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
     }
 
     match &cli.command {
-        Commands::JailShim { args } => {
+        Commands::CrunShim { args } => {
             std::process::exit(shim::main(args));
         }
 
@@ -1799,29 +1809,18 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
             Ok(())
         }
 
-        Commands::Doctor {
-            json,
-            operations,
-            fix,
-            yes,
-            pf_conf,
-        } => {
+        Commands::Doctor { json, operations } => {
             use legion_local::doctor;
-            if !cfg!(target_os = "freebsd") {
-                bail!("`legion local doctor` checks a FreeBSD host");
+            if !cfg!(target_os = "linux") {
+                bail!("`legion local doctor` checks a Linux host");
             }
             let sys = Shell::new();
-            if fix.is_some() {
-                let hooks = legion_sys::pffix::Hooks {
-                    anchor: "legion-local/*",
-                    lines: legion_local::net::HOOKS,
-                };
-                return crate::doctor::fix_pf(&sys, pf_conf, &[hooks], *yes);
-            }
             let zfs_root = resolve_zfs_root(cli, &sys);
+            let oci_runtime = cli.oci_runtime.to_string_lossy();
             let host = doctor::Host {
                 root: is_root(),
                 zfs_root: zfs_root.as_deref(),
+                oci_runtime: &oci_runtime,
                 subnet: legion_build::net::check_subnet().map_err(|e| e.to_string()),
             };
             let wanted = if operations.is_empty() {
@@ -2016,7 +2015,7 @@ pub async fn run_cli(cli: &Cli) -> Result<()> {
                 let plat = format!(
                     "{}/{}",
                     if img.config.os.is_empty() {
-                        "freebsd"
+                        "linux"
                     } else {
                         &img.config.os
                     },
@@ -2491,7 +2490,7 @@ async fn containers(cli: &Cli) -> Result<()> {
 
 #[cfg(not(unix))]
 async fn containers(_: &Cli) -> Result<()> {
-    bail!("containers run in jails, which need FreeBSD")
+    bail!("containers run on Linux")
 }
 
 #[cfg(test)]

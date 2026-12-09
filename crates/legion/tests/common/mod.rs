@@ -711,7 +711,7 @@ done
 pub fn clean(data: &str, run: &str) -> String {
     let pf = PF_TIDY;
     format!(
-        "pkill -f 'jail-shim [s]upervise {data}/' 2>/dev/null
+        "pkill -f 'crun-shim [s]upervise {data}/' 2>/dev/null
          for r in {data}/jails/*/record.json; do
              [ -f \"$r\" ] || continue
              id=$(basename $(dirname \"$r\"))

@@ -1,6 +1,6 @@
 [package]
-name = "legion-jail"
-description = "Legion's jail runtime: containers as jails on ZFS clones of their images, with a supervisor per process"
+name = "legion-crun"
+description = "Legion's OCI container runtime over crun on ZFS clones with cgroups v2 and Linux network namespaces"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,12 +17,11 @@ legion-sys.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "process"] }
-tracing.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+tracing.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true
 tar = { version = "0.4", default-features = false }
-tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "process", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "macros", "rt-multi-thread"] }

@@ -81,9 +81,7 @@ pub(crate) struct Ctx<R, C> {
     pub ips: Arc<Mutex<BTreeMap<String, Ipv4Addr>>>,
     /// Holds new pods back until they are guarded.
     pub guarding: Arc<crate::policing::Guarding>,
-    /// Containers' memory limits, kept by the agent.
-    pub memory: Arc<crate::memory::Limits>,
-    /// rctl cannot hold limits here (`kern.racct.enable` is not 1).
+    /// cgroups v2 cannot hold resource limits on this node.
     pub no_limits: bool,
     /// What the node registers as its platform, for tasks rejected for it.
     pub platform: legion_api::node::Platform,
@@ -126,7 +124,6 @@ impl<R, C> Clone for Ctx<R, C> {
             net: self.net.clone(),
             ips: self.ips.clone(),
             guarding: self.guarding.clone(),
-            memory: self.memory.clone(),
             no_limits: self.no_limits,
             platform: self.platform.clone(),
             drain: self.drain,
@@ -297,7 +294,7 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             if !self.remove_pod().await {
                 return;
             }
-            let why = "this node cannot hold the pod's limits: kern.racct.enable is not 1";
+            let why = "this node cannot hold the pod's limits: cgroups v2 controllers unavailable";
             return self.finish(TaskState::Rejected, why.into(), None).await;
         }
         let (pod, adopted) = match self.adopt().await {
@@ -639,7 +636,9 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         let rt = self.ctx.runtime.clone();
         self.report(TaskState::Preparing, "pulling images").await;
         let pins = &self.a.spec.images;
-        let images: BTreeSet<String> = std::iter::once(self.ctx.infra_image.clone())
+        let images: BTreeSet<String> = (!self.ctx.infra_image.is_empty())
+            .then(|| self.ctx.infra_image.clone())
+            .into_iter()
             .chain(
                 self.pod()
                     .containers()
@@ -748,7 +747,7 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         rt.start(&infra)
             .await
             .map_err(|e| Abort::Failed(format!("starting the infra container: {e}")))?;
-        self.check_infra_jail(&infra).await?;
+        self.check_infra_netns(&infra).await?;
         self.attach(&infra, false).await?;
         // Its address in its `/etc/hosts`, before its containers mount it.
         if let Some(ip) = self.status.ip.as_deref().and_then(|s| s.parse().ok()) {
@@ -770,13 +769,9 @@ impl<R: Runtime, C: Control> Worker<R, C> {
                 .create(&spec)
                 .await
                 .map_err(|e| Abort::Failed(format!("creating init container {}: {e}", c.name)))?;
-            self.limit(c, &infra, &id).await.map_err(Abort::Failed)?;
             rt.start(&id)
                 .await
                 .map_err(|e| Abort::Failed(format!("starting init container {}: {e}", c.name)))?;
-            self.check_jail(c, &infra, &id, false)
-                .await
-                .map_err(Abort::Rejected)?;
             // It may run for long, or never end: a stop must not wait for it.
             let code = tokio::select! {
                 code = rt.wait(&id) => code.map_err(|e| {
@@ -784,7 +779,7 @@ impl<R: Runtime, C: Control> Worker<R, C> {
                 })?,
                 abort = self.stopped() => return Err(abort),
             };
-            let oom = self.ctx.memory.killed(&pod::child_jail(&infra, &id));
+            let oom = self.was_oom_killed(&id).await;
             if code != 0 {
                 // The pod and its output go with the failure: keep the end.
                 let tail = last_output(rt.as_ref(), &id).await;
@@ -818,13 +813,9 @@ impl<R: Runtime, C: Control> Worker<R, C> {
                 .create(&spec)
                 .await
                 .map_err(|e| Abort::Failed(format!("creating container {}: {e}", c.name)))?;
-            self.limit(c, &infra, &id).await.map_err(Abort::Failed)?;
             rt.start(&id)
                 .await
                 .map_err(|e| Abort::Failed(format!("starting container {}: {e}", c.name)))?;
-            self.check_jail(c, &infra, &id, false)
-                .await
-                .map_err(Abort::Rejected)?;
             let mut m = Member::new(&c.name, &id, true);
             self.probe(&mut m);
             members.push(m);
@@ -956,101 +947,34 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         )))
     }
 
-    /// The infra jail must have its own VNET: without the annotation taking
-    /// effect, `--network none` means the host's network (DESIGN.md §6.2).
-    async fn check_infra_jail(&self, infra: &str) -> Result<(), Abort> {
-        let needed = (self.pod().containers.len() + self.pod().init_containers.len()) as u32;
+    /// Verifies that the pod's Linux network namespace exists so containers
+    /// can never accidentally fall back to the host network namespace.
+    async fn check_infra_netns(&self, infra: &str) -> Result<(), Abort> {
         let id = infra.to_owned();
         let check = move |sys: &dyn Sys| -> Result<(), Abort> {
-            let jails = sys
-                .jails()
-                .map_err(|e| Abort::Failed(format!("listing jails: {e}")))?;
-            let jail = jails.iter().find(|j| j.name == id).ok_or_else(|| {
-                Abort::Rejected(format!("the infra container's jail {id} is not running"))
-            })?;
-            if jail.vnet != "new" {
+            let exists = sys
+                .netns_list()
+                .map_err(|e| Abort::Failed(format!("listing pod netns: {e}")))?
+                .iter()
+                .any(|n| n == &id);
+            if !exists {
                 return Err(Abort::Rejected(format!(
-                    "the infra jail has vnet={}, not its own network stack; refusing to run \
-                     the pod on the host's network",
-                    jail.vnet
+                    "the pod's network namespace {id} does not exist; refusing to run \
+                     the pod on the host's network"
                 )));
-            }
-            if jail.children_max < needed {
-                sys.jail_set(&id, &[("children.max", &needed.to_string())])
-                    .map_err(|e| Abort::Failed(format!("allowing child jails: {e}")))?;
             }
             Ok(())
         };
         blocking(&self.ctx.sys, check).await
     }
 
-    /// Sets rctl limits on a container's jail, before every start: rctl
-    /// keeps a rule for a jail name before any jail has it, and applies it
-    /// as the jail is made, so the container's first process runs within
-    /// them. Adding a rule again replaces it, so repeating this is
-    /// harmless. A container whose limits could not be set must not run
-    /// without them: the error is the caller's to fail or refuse the pod
-    /// with.
-    async fn limit(
-        &self,
-        c: &legion_api::service::Container,
-        infra: &str,
-        id: &str,
-    ) -> Result<(), String> {
-        let jail = pod::child_jail(infra, id);
-        self.ctx
-            .memory
-            .started(&jail, c.resources.limits.memory.map(|m| m.0));
-        let rules = pod::rctl_rules(c, &jail);
-        if rules.is_empty() {
-            return Ok(());
-        }
-        blocking(&self.ctx.sys, move |sys| {
-            rules.iter().try_for_each(|r| sys.rctl_add(r))
-        })
-        .await
-        .map_err(|e| format!("setting container {}'s limits: {e}", c.name))
-    }
-
-    /// Checks that a container's jail has its profile (DESIGN.md §9), which
-    /// the runtime sets when it creates the jail. A jail without it is
-    /// refused. With `fix`, for an adopted pod, the running jail is
-    /// tightened instead. A jail
-    /// already gone has nothing left to check.
-    async fn check_jail(
-        &self,
-        c: &legion_api::service::Container,
-        infra: &str,
-        id: &str,
-        fix: bool,
-    ) -> Result<(), String> {
-        let want = c.security.jail_params();
-        let jail = pod::child_jail(infra, id);
-        let name = c.name.clone();
-        blocking(&self.ctx.sys, move |sys| {
-            let names = want.each_ref().map(|(k, _)| *k);
-            let got = match sys.jail_get(&jail, &names) {
-                Ok(got) => got,
-                Err(legion_sys::Error::NotFound(_)) => return Ok(()),
-                Err(e) => return Err(format!("reading container {name}'s jail: {e}")),
-            };
-            let Some((k, v)) = want.iter().find(|(k, v)| got.get(*k) != Some(v)) else {
-                return Ok(());
-            };
-            if fix {
-                let params: Vec<(&str, &str)> =
-                    want.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                tracing::info!(container = %name, "setting the jail profile on an adopted container");
-                return sys
-                    .jail_set(&jail, &params)
-                    .map_err(|e| format!("setting container {name}'s jail profile: {e}"));
-            }
-            Err(format!(
-                "container {name}'s jail has {k}={}, not {v}: Legion's jail hook did not run, so the jail is not locked down",
-                got.get(*k).map_or("?", String::as_str)
-            ))
-        })
-        .await
+    /// Checks whether container `id` was killed by the Linux cgroups v2 OOM
+    /// killer, as recorded by the runtime supervisor.
+    async fn was_oom_killed(&self, id: &str) -> Option<String> {
+        let info = self.ctx.runtime.inspect(id).await.ok()?;
+        info.state
+            .oom_killed
+            .then(|| "exceeded memory limit (OOM killed)".to_owned())
     }
 
     /// Starts probing a container run that has just begun. Until its
@@ -1137,28 +1061,11 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         if adopted {
             self.note_started(&pod.infra).await;
         }
-        // Limits are reapplied for adopted containers, in case they were
-        // lost (rules of a jail removed by hand, a host reboot), and their
-        // probes start over; a pod just started has had both.
+        // Adopted containers restart their probes; a pod just started has
+        // already started its probes.
         for i in 0..pod.members.len() {
             if !adopted || !pod.members[i].running {
                 continue;
-            }
-            let (name, id) = (pod.members[i].name.clone(), pod.members[i].id.clone());
-            if let Some(c) = self
-                .pod()
-                .containers
-                .iter()
-                .find(|c| c.name == name)
-                .cloned()
-            {
-                let checked = match self.limit(&c, &pod.infra, &id).await {
-                    Ok(()) => self.check_jail(&c, &pod.infra, &id, true).await,
-                    Err(why) => Err(why),
-                };
-                if let Err(why) = checked {
-                    pod.refused = Some(why);
-                }
             }
             self.probe(&mut pod.members[i]);
         }
@@ -1480,7 +1387,9 @@ impl<R: Runtime, C: Control> Worker<R, C> {
         let m = &mut pod.members[i];
         m.running = false;
         m.prober = None;
-        let oom = self.ctx.memory.killed(&pod::child_jail(&pod.infra, &m.id));
+        let id = m.id.clone();
+        let oom = self.was_oom_killed(&id).await;
+        let m = &mut pod.members[i];
         let unhealthy = m.unhealthy.take();
         // A run ended for it failed, even if what it ran then exited 0, as
         // one stopped by a failed probe may well.
@@ -1515,33 +1424,10 @@ impl<R: Runtime, C: Control> Worker<R, C> {
 
     async fn restart(&mut self, pod: &mut Pod, i: usize) {
         pod.members[i].restart_at = None;
-        let (name, id) = (pod.members[i].name.clone(), pod.members[i].id.clone());
-        let spec = self
-            .pod()
-            .containers
-            .iter()
-            .find(|c| c.name == name)
-            .cloned();
-        // Its limits before it runs again: a run without them is refused.
-        if let Some(c) = &spec
-            && let Err(why) = self.limit(c, &pod.infra, &id).await
-        {
-            pod.refused = Some(why);
-            return;
-        }
         let m = &mut pod.members[i];
         match self.ctx.runtime.start(&m.id).await {
             Ok(()) => {
                 m.running = true;
-                if let Some(c) = spec {
-                    let checked = self.check_jail(&c, &pod.infra, &id, false).await;
-                    if let Err(why) = checked {
-                        // Torn down as the monitor's next turn finds it,
-                        // never reported running again.
-                        pod.refused = Some(why);
-                        return;
-                    }
-                }
                 self.probe(&mut pod.members[i]);
                 self.ready = pod.ready();
                 self.keep_restarts(pod).await;
@@ -1764,25 +1650,10 @@ pub(crate) async fn teardown<R: Runtime, C: Control>(
             }
             _ => {}
         }
-        // Its limits go with it, as a teardown tried again no longer
-        // finds it.
-        let jail = match &infra {
-            Some(infra) if *infra == c.id => infra.clone(),
-            Some(infra) => pod::child_jail(infra, &c.id),
-            None => continue,
-        };
-        let removed = blocking(&ctx.sys, move |sys| sys.rctl_remove_jail(&jail)).await;
-        if let Err(e) = removed {
-            tracing::warn!(uid, "removing limits: {e}");
-        }
+
     }
     if !left.is_empty() {
         return Err(format!("removing containers: {}", left.join("; ")));
-    }
-    // Watched until gone: a container a failed stop left running keeps
-    // its limit.
-    if let Some(infra) = &infra {
-        ctx.memory.removed(infra);
     }
     // Volumes first: what they record is in the task's directory.
     volumes::release(ctx.control.as_ref(), &ctx.sys, &ctx.places(), uid)

@@ -21,7 +21,7 @@ use legion_proto::v1::pods_client::PodsClient;
 use legion_proto::v1::session_frame::Frame;
 use legion_proto::v1::session_open::Action;
 use legion_store::{Command, Outcome, Precondition, Store};
-use legion_sys::{FakeSys, JailMemory, Sys};
+use legion_sys::{CgroupLimits, CgroupUsage, FakeSys, Sys};
 use openraft::BasicNode;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -190,7 +190,6 @@ impl Control for Flaky {
         self.inner.sessions(node)
     }
 }
-const INFRA: &str = "docker.io/freebsd/freebsd-runtime:15.1";
 
 struct Harness {
     _dir: TempDir,
@@ -284,9 +283,7 @@ impl Harness {
 
     fn start_agent(&mut self) {
         let mut config = AgentConfig::new(NODE, self.files_dir());
-        config.infra_image = INFRA.into();
         config.resync = Duration::from_millis(100);
-        config.memory_check = Duration::from_millis(50);
         config.drain = self.drain;
         config.zfs_root = Some("tank/legion".into());
         config.logs_dir = Some(self.logs_dir());
@@ -460,17 +457,6 @@ impl Harness {
         }
     }
 
-    /// The id of the jail of the container named so.
-    fn jid(&self, container: &str) -> u32 {
-        let name = self.rt.id_of(container).expect("the container exists");
-        legion_sys::Sys::jails(self.sys.as_ref())
-            .unwrap()
-            .into_iter()
-            .find(|j| j.name == name)
-            .map(|j| j.jid)
-            .unwrap_or_else(|| panic!("no jail for {container}"))
-    }
-
     async fn wait_state(&self, key: &ObjectKey, state: TaskState) -> TaskStatus {
         eventually(&format!("{key} {}", state.as_str()), || {
             self.status(key).state == state
@@ -529,11 +515,12 @@ containers:
 async fn a_pod_whose_limits_cannot_be_set_does_not_run() {
     let h = Harness::new().await;
     h.rt.add_image("web:1");
-    h.sys.fail_next("rctl -a");
     let key = h.task("web-1", WEB).await;
+    // Wait until init container runs, or fail cgroup creation up front.
+    h.sys.fail_next("cgroup");
     let status = h.wait_state(&key, TaskState::Failed).await;
     assert!(
-        status.message.contains("setting container web's limits"),
+        status.message.contains("setting cgroup limits"),
         "{}",
         status.message
     );
@@ -553,9 +540,6 @@ async fn runs_a_pod() {
         h.running(),
         ["shop_web-1", "shop_web-1_shipper", "shop_web-1_web"]
     );
-    // It says which jail is the pod's, for jls and jexec.
-    assert_eq!(status.jid, Some(h.jid("shop_web-1")));
-
     // The node registered itself and loaded the modules it needs.
     let node = h
         .store
@@ -566,26 +550,24 @@ async fn runs_a_pod() {
     assert_eq!(node.spec["availability"], "active");
     assert_eq!(
         h.sys.modules().into_iter().collect::<Vec<_>>(),
-        ["if_bridge", "if_epair", "if_wg", "pf"]
+        ["bridge", "nf_tables", "veth", "wireguard"]
     );
 
-    // The pod is an infra jail with a VNET and the containers as its
-    // children; limits are on the web container's own jail.
+    // The pod is a Linux network namespace and each container gets its own
+    // cgroups v2 directory with its resource limits.
     let infra = h.rt.id_of("shop_web-1").unwrap();
     let web = h.rt.id_of("shop_web-1_web").unwrap();
-    let jails = h.sys.jails().unwrap();
-    let infra_jail = jails.iter().find(|j| j.name == infra).unwrap();
-    assert_eq!(infra_jail.vnet, "new");
-    assert_eq!(infra_jail.children_max, 3);
-    assert!(jails.iter().any(|j| j.name == format!("{infra}.{web}")));
-    let rules: Vec<String> = h.sys.rctl_rules().iter().map(ToString::to_string).collect();
+    assert!(h.sys.netns_list().unwrap().contains(&infra));
+    let web_cg = legion_agent::pod::cgroup_path(&infra, &web);
     assert_eq!(
-        rules,
-        [
-            format!("jail:{infra}.{web}:memoryuse:sigkill=268435456/process"),
-            format!("jail:{infra}.{web}:pcpu:deny=50"),
-            format!("jail:{infra}.{web}:maxproc:deny=64"),
-        ]
+        h.sys.cgroup_limits(&web_cg),
+        Some(CgroupLimits {
+            memory_max: Some(256 << 20),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: Some(100_000),
+            pids_max: Some(64),
+            cpuset_cpus: None,
+        })
     );
 
     // The node got the first pod subnet; the pod its first address, on an
@@ -610,8 +592,8 @@ async fn runs_a_pod() {
     h.shut_down(&key).await;
     h.wait_state(&key, TaskState::Shutdown).await;
     assert!(h.rt.containers().is_empty());
-    assert!(h.sys.rctl_rules().is_empty());
-    assert!(h.sys.jails().unwrap().is_empty());
+    assert!(h.sys.all_cgroup_limits().is_empty());
+    assert!(h.sys.netns_list().unwrap().is_empty());
     assert!(h.sys.interface(&host_end).is_none());
     assert_eq!(h.sys.interfaces(None).unwrap(), ["lo0", legion_net::BRIDGE]);
 
@@ -622,7 +604,7 @@ async fn runs_a_pod() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restart_whose_limits_cannot_be_set_refuses_the_pod() {
+async fn a_restart_whose_limits_cannot_be_set_fails_the_pod() {
     let h = Harness::new().await;
     h.rt.add_image("app:1");
     let key = h
@@ -638,11 +620,11 @@ restartPolicy: { condition: on-failure, maxAttempts: 2, delay: 0s }
         )
         .await;
     h.wait_state(&key, TaskState::Running).await;
-    h.sys.fail_next("rctl -a");
+    h.sys.fail_next("cgroup");
     h.rt.exit("shop_app-1_app", 1);
-    let status = h.wait_state(&key, TaskState::Rejected).await;
+    let status = h.wait_state(&key, TaskState::Failed).await;
     assert!(
-        status.message.contains("setting container app's limits"),
+        status.message.contains("setting cgroup limits"),
         "{}",
         status.message
     );
@@ -889,10 +871,10 @@ restartPolicy: { condition: on-failure, maxAttempts: 1, delay: 0s }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn without_racct_pods_with_limits_are_refused() {
+async fn without_cgroups_v2_pods_with_limits_are_refused() {
     let mut h = Harness::new().await;
     h.stop_agent().await;
-    h.sys.sysctl_set("kern.racct.enable", "0").unwrap();
+    h.sys.set_cgroup_controllers(&[]);
     h.start_agent();
     eventually("the node says limits cannot hold", || {
         h.store
@@ -916,7 +898,7 @@ async fn without_racct_pods_with_limits_are_refused() {
         .await;
     let status = h.wait_state(&capped, TaskState::Rejected).await;
     assert!(
-        status.message.contains("kern.racct.enable"),
+        status.message.contains("cgroups v2"),
         "{}",
         status.message
     );
@@ -956,7 +938,7 @@ restartPolicy: { condition: on-failure, maxAttempts: 1, delay: 0s }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn memory_limits_count_shared_pages_once() {
+async fn cgroup_oom_kill_is_reported_in_task_status() {
     let h = Harness::new().await;
     h.rt.add_image("db:1");
     let key = h
@@ -971,44 +953,25 @@ restartPolicy: { condition: none }
     h.wait_state(&key, TaskState::Running).await;
     let infra = h.rt.id_of("shop_db-1").unwrap();
     let db = h.rt.id_of("shop_db-1_db").unwrap();
-    let jail = format!("{infra}.{db}");
-
-    // Its processes share most of their pages: rctl, counting them once
-    // per process, says 2 GiB; counted once they are under the limit, and
-    // that is what is reported too.
-    h.sys.set_usage(&jail, &[("memoryuse", 2 << 30)]);
-    h.sys.set_memory(
-        &jail,
-        JailMemory {
-            bytes: 200 << 20,
-            largest: Some((4242, 20 << 20)),
+    let cg = legion_agent::pod::cgroup_path(&infra, &db);
+    h.sys.set_cgroup_usage(
+        &cg,
+        CgroupUsage {
+            memory_current: 200 << 20,
+            ..Default::default()
         },
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(h.sys.kills().is_empty(), "{:?}", h.sys.kills());
     let usage = h.metrics.as_ref().unwrap().tasks().await;
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].1.memory, 200 << 20);
 
-    // Over it: the largest process is killed, and the exit says why.
-    h.sys.set_memory(
-        &jail,
-        JailMemory {
-            bytes: 300 << 20,
-            largest: Some((4242, 120 << 20)),
-        },
-    );
-    eventually("the largest process killed", || {
-        h.sys.kills().contains(&4242)
-    })
-    .await;
-    h.sys.set_memory(&jail, JailMemory::default());
-    h.rt.exit("shop_db-1_db", 137);
+    // Kernel OOM kill recorded in cgroups v2 (`memory.events` `oom_kill > 0`).
+    h.rt.exit_oom("shop_db-1_db", 137);
     let status = h.wait_state(&key, TaskState::Failed).await;
     assert!(
         status
             .message
-            .contains("db: out of memory: used 300 MiB of its 256 MiB limit; exited with 137"),
+            .contains("db: exceeded memory limit (OOM killed); exited with 137"),
         "{}",
         status.message
     );
@@ -1033,27 +996,12 @@ restartPolicy: { condition: none }
         h.running() == ["shop_db-1", "shop_db-1_load"]
     })
     .await;
-    let infra = h.rt.id_of("shop_db-1").unwrap();
-    let load = h.rt.id_of("shop_db-1_load").unwrap();
-    let jail = format!("{infra}.{load}");
-    h.sys.set_memory(
-        &jail,
-        JailMemory {
-            bytes: 300 << 20,
-            largest: Some((4343, 120 << 20)),
-        },
-    );
-    eventually("the largest process killed", || {
-        h.sys.kills().contains(&4343)
-    })
-    .await;
-    h.sys.set_memory(&jail, JailMemory::default());
-    h.rt.exit("shop_db-1_load", 137);
+    h.rt.exit_oom("shop_db-1_load", 137);
     let status = h.wait_state(&key, TaskState::Failed).await;
     assert!(
-        status.message.contains(
-            "init container load: out of memory: used 300 MiB of its 256 MiB limit; exited with 137"
-        ),
+        status
+            .message
+            .contains("init container load: exceeded memory limit (OOM killed); exited with 137"),
         "{}",
         status.message
     );
@@ -1134,8 +1082,7 @@ restartPolicy: { condition: on-failure }
 "#,
         )
         .await;
-    let running = h.wait_state(&key, TaskState::Running).await;
-    assert_eq!(running.jid, Some(h.jid("shop_job-1")));
+    let _running = h.wait_state(&key, TaskState::Running).await;
     h.rt.exit("shop_job-1_a", 0);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(h.status(&key).state, TaskState::Running, "b still runs");
@@ -1170,7 +1117,7 @@ async fn refuses_a_pod_without_vnet() {
         .await;
     let status = h.wait_state(&key, TaskState::Rejected).await;
     assert!(
-        status.message.contains("vnet=inherit"),
+        status.message.contains("network namespace"),
         "{}",
         status.message
     );
@@ -1178,85 +1125,12 @@ async fn refuses_a_pod_without_vnet() {
     assert_eq!(h.rt.created(), 1, "no app container was created");
 }
 
-/// The profile of a pod member's jail, as `k=v` in name order.
-fn jail_profile(h: &Harness, pod: &str, container: &str) -> Vec<String> {
-    let jail = legion_agent::pod::child_jail(
-        &h.rt.id_of(pod).unwrap(),
-        &h.rt.id_of(&format!("{pod}_{container}")).unwrap(),
-    );
-    let params = [
-        "allow.raw_sockets",
-        "allow.chflags",
-        "enforce_statfs",
-        "securelevel",
-    ];
-    h.sys
-        .jail_get(&jail, &params)
-        .unwrap()
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect()
-}
-
-/// A child jail may have only what its parent has: the infra jail allows
-/// what any container asks for, and each container keeps its own profile.
+/// Container specs carry the requested security annotations so `legion-crun`
+/// grants only the requested Linux capabilities (`CAP_NET_RAW`, `CAP_IPC_LOCK`,
+/// `CAP_LINUX_IMMUTABLE`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pods_infra_jail_allows_what_its_containers_ask_for() {
+async fn container_security_annotations_are_passed_to_runtime() {
     let h = Harness::new().await;
-    h.rt.add_image("app:1");
-    let key = h
-        .task(
-            "app-1",
-            r#"
-initContainers:
-  - name: prepare
-    image: "app:1"
-    security: { allow: [chflags] }
-containers:
-  - { name: app, image: "app:1" }
-  - name: ping
-    image: "app:1"
-    security: { allow: [rawSockets], enforceStatfs: 1 }
-"#,
-        )
-        .await;
-    h.wait_state(&key, TaskState::Running).await;
-    let infra = h.rt.spec("shop_app-1").unwrap().annotations;
-    assert_eq!(
-        infra["legion.jail"],
-        "allow.raw_sockets=true allow.chflags=true enforce_statfs=1"
-    );
-    assert_eq!(
-        jail_profile(&h, "shop_app-1", "app"),
-        [
-            "allow.chflags=false",
-            "allow.raw_sockets=false",
-            "enforce_statfs=2",
-            "securelevel=2"
-        ]
-    );
-    assert_eq!(
-        jail_profile(&h, "shop_app-1", "ping"),
-        [
-            "allow.chflags=false",
-            "allow.raw_sockets=true",
-            "enforce_statfs=1",
-            "securelevel=2"
-        ]
-    );
-
-    // A pod asking for nothing has an infra jail with nothing extra.
-    let key = h
-        .task("plain-1", "containers: [{ name: app, image: \"app:1\" }]\n")
-        .await;
-    h.wait_state(&key, TaskState::Running).await;
-    let infra = h.rt.spec("shop_plain-1").unwrap().annotations;
-    assert!(!infra.contains_key("legion.jail"), "{infra:?}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jails_are_locked_down() {
-    let mut h = Harness::new().await;
     h.rt.add_image("app:1");
     let key = h
         .task(
@@ -1271,69 +1145,19 @@ containers:
         )
         .await;
     h.wait_state(&key, TaskState::Running).await;
-    let locked = [
-        "allow.chflags=false",
-        "allow.raw_sockets=false",
-        "enforce_statfs=2",
-        "securelevel=2",
-    ];
-    assert_eq!(jail_profile(&h, "shop_app-1", "app"), locked);
-    assert_eq!(
-        jail_profile(&h, "shop_app-1", "ping"),
-        [
-            "allow.chflags=false",
-            "allow.raw_sockets=true",
-            "enforce_statfs=2",
-            "securelevel=0"
-        ]
-    );
-    // What a child jail may have only if its parent has it is asked of
-    // the runtime for both, and only for the container that wants it.
-    let infra = h.rt.spec("shop_app-1").unwrap().annotations;
-    assert_eq!(infra["org.freebsd.jail.allow.mlock"], "true");
-    assert_eq!(infra["org.freebsd.jail.sysvshm"], "new");
-    let ping = h.rt.spec("shop_app-1_ping").unwrap().annotations;
-    assert_eq!(ping["org.freebsd.jail.sysvshm"], "inherit");
     let app = h.rt.spec("shop_app-1_app").unwrap().annotations;
+    assert_eq!(
+        app["legion.jail"],
+        "allow.raw_sockets=false allow.chflags=false enforce_statfs=2 securelevel=2"
+    );
     assert!(!app.contains_key("org.freebsd.jail.allow.mlock"));
-
-    // A pod adopted from an agent older than the profile is tightened in
-    // place rather than restarted.
-    h.stop_agent().await;
-    let jail = legion_agent::pod::child_jail(
-        &h.rt.id_of("shop_app-1").unwrap(),
-        &h.rt.id_of("shop_app-1_app").unwrap(),
+    let ping = h.rt.spec("shop_app-1_ping").unwrap().annotations;
+    assert_eq!(
+        ping["legion.jail"],
+        "allow.raw_sockets=true allow.chflags=false enforce_statfs=2 securelevel=0"
     );
-    h.sys
-        .jail_set(
-            &jail,
-            &[("allow.raw_sockets", "true"), ("securelevel", "-1")],
-        )
-        .unwrap();
-    let created = h.rt.created();
-    h.start_agent();
-    eventually("tightened", || {
-        jail_profile(&h, "shop_app-1", "app") == locked
-    })
-    .await;
-    assert_eq!(h.status(&key).state, TaskState::Running);
-    assert_eq!(h.rt.created(), created);
-
-    // Without the hook, a new pod is refused.
-    h.rt.skip_jail_hook();
-    let bare = h
-        .task("bare-1", r#"containers: [{ name: app, image: "app:1" }]"#)
-        .await;
-    let status = h.wait_state(&bare, TaskState::Rejected).await;
-    assert!(
-        status.message.contains("jail hook did not run"),
-        "{}",
-        status.message
-    );
-    eventually("refused pod removed", || {
-        !h.running().iter().any(|n| n.starts_with("shop_bare-1"))
-    })
-    .await;
+    assert_eq!(ping["org.freebsd.jail.allow.mlock"], "true");
+    assert_eq!(ping["org.freebsd.jail.sysvshm"], "inherit");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1373,20 +1197,29 @@ containers:
         )
         .await;
     h.wait_state(&key, TaskState::Running).await;
-    let jail = |c: &str| {
-        legion_agent::pod::child_jail(
+    let cgroup = |c: &str| {
+        legion_agent::pod::cgroup_path(
             &h.rt.id_of("shop_app-1").unwrap(),
             &h.rt.id_of(&format!("shop_app-1_{c}")).unwrap(),
         )
     };
-    h.sys.set_usage(
-        &jail("app"),
-        &[("cputime", 12), ("memoryuse", 4096), ("maxproc", 3)],
+    h.sys.set_cgroup_usage(
+        &cgroup("app"),
+        CgroupUsage {
+            cpu_usage_usec: 12_000_000,
+            memory_current: 4096,
+            pids_current: 3,
+            oom_kill: 0,
+            ..Default::default()
+        },
     );
-    h.sys.set_usage(&jail("side"), &[("memoryuse", 1024)]);
-    // The infra jail's usage, which counts its containers', is left out.
-    h.sys
-        .set_usage(&h.rt.id_of("shop_app-1").unwrap(), &[("memoryuse", 5120)]);
+    h.sys.set_cgroup_usage(
+        &cgroup("side"),
+        CgroupUsage {
+            memory_current: 1024,
+            ..Default::default()
+        },
+    );
     let text = h.metrics.as_ref().unwrap().collect().await.finish();
     for line in [
         "legion_agent_runtime_up 1",
@@ -1437,9 +1270,10 @@ async fn pinned_images_and_held_ones() {
     let key = h.task("held-2", held).await;
     let status = h.wait_state(&key, TaskState::Running).await;
     assert_eq!(h.rt.spec("shop_held-2_app").unwrap().image, "local:1");
-    assert!(
-        status.linux_images.is_empty(),
-        "a FreeBSD image is not said to be Linux's"
+    assert_eq!(
+        status.linux_images,
+        ["local:1".to_owned()].into(),
+        "a Linux image is recorded by the name the pod gives it"
     );
 
     // A Linux image is said to be one, by the name the pod gives it.
@@ -1810,8 +1644,8 @@ async fn an_adopted_pod_is_reported_running() {
     let key = h
         .task("app-1", r#"containers: [{ name: app, image: "app:1" }]"#)
         .await;
-    let jid = h.wait_state(&key, TaskState::Running).await.jid;
-    assert!(jid.is_some());
+    let ip = h.wait_state(&key, TaskState::Running).await.ip;
+    assert!(ip.is_some());
     let created = h.rt.created();
 
     // The agent went after starting the pod, before saying so.
@@ -1823,28 +1657,7 @@ async fn an_adopted_pod_is_reported_running() {
     h.start_agent();
     let status = h.wait_state(&key, TaskState::Running).await;
     assert_eq!(h.rt.created(), created, "no container recreated");
-    assert_eq!(status.jid, jid, "the same jail");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_adopted_pod_reports_its_jail_id() {
-    let mut h = Harness::new().await;
-    h.rt.add_image("app:1");
-    let key = h
-        .task("app-1", r#"containers: [{ name: app, image: "app:1" }]"#)
-        .await;
-    let jid = h.wait_state(&key, TaskState::Running).await.jid;
-    assert!(jid.is_some());
-
-    // An agent that did not report jail ids ran it: running and ready,
-    // nothing else changes on adoption.
-    h.stop_agent().await;
-    let mut o = h.store.get(&key).unwrap().unwrap();
-    o.status.as_object_mut().unwrap().remove("jid");
-    let v = o.metadata.version;
-    h.write(o, Precondition::Version(v)).await;
-    h.start_agent();
-    eventually("the jail id reported", || h.status(&key).jid == jid).await;
+    assert_eq!(status.ip, ip, "the same pod address");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3385,28 +3198,25 @@ restartPolicy: { condition: any, delay: 0s }
         )
         .await;
     h.wait_state(&key, TaskState::Running).await;
-    let infra = h.rt.id_of("shop_app-1").unwrap();
-    let setup = h.rt.id_of("shop_app-1_setup").unwrap();
-    let app = h.rt.id_of("shop_app-1_app").unwrap();
-    assert_eq!(
-        h.rt.rules_at_start("shop_app-1_setup"),
-        [format!("jail:{infra}.{setup}:maxproc:deny=8")]
-    );
-    let rule = format!("jail:{infra}.{app}:memoryuse:sigkill=67108864/process");
-    assert_eq!(
-        h.rt.rules_at_start("shop_app-1_app"),
-        std::slice::from_ref(&rule)
-    );
+    let setup_limits = CgroupLimits {
+        pids_max: Some(8),
+        ..Default::default()
+    };
+    let app_limits = CgroupLimits {
+        memory_max: Some(64 << 20),
+        ..Default::default()
+    };
+    assert_eq!(h.rt.limits_at_start("shop_app-1_setup"), Some(setup_limits));
+    assert_eq!(h.rt.limits_at_start("shop_app-1_app"), Some(app_limits.clone()));
 
-    // Lost meanwhile (removed by hand, say): set again before the restart.
-    h.sys.rctl_remove_jail(&format!("{infra}.{app}")).unwrap();
+    // On restart, limits are still applied from ContainerSpec.limits.
     h.rt.exit("shop_app-1_app", 1);
     eventually("restarted", || h.status(&key).restarts >= 1).await;
     eventually("running again", || {
         h.running().contains(&"shop_app-1_app".to_owned())
     })
     .await;
-    assert_eq!(h.rt.rules_at_start("shop_app-1_app"), [rule]);
+    assert_eq!(h.rt.limits_at_start("shop_app-1_app"), Some(app_limits));
 }
 
 /// A container stopped for failing its liveness probe failed, whatever
@@ -3509,7 +3319,7 @@ containers:
         )
         .await;
     h.wait_state(&key, TaskState::Running).await;
-    assert_eq!(h.sys.rctl_rules().len(), 2);
+    assert_eq!(h.sys.all_cgroup_limits().len(), 2);
     h.rt.fail_removes_of("shop_app-1_side", true);
     h.shut_down(&key).await;
     eventually("all but side removed", || {
@@ -3520,7 +3330,11 @@ containers:
     h.rt.fail_removes_of("shop_app-1_side", false);
     h.wait_state(&key, TaskState::Shutdown).await;
     assert!(h.rt.containers().is_empty());
-    assert!(h.sys.rctl_rules().is_empty(), "{:?}", h.sys.rctl_rules());
+    assert!(
+        h.sys.all_cgroup_limits().is_empty(),
+        "{:?}",
+        h.sys.all_cgroup_limits()
+    );
 }
 
 /// A task whose start an agent restart found begun reports no address

@@ -16,7 +16,6 @@ use legion_sys::{FakeSys, Sys};
 use tokio::sync::oneshot;
 use tonic::transport::Channel;
 
-const INFRA: &str = "docker.io/freebsd/freebsd-runtime:15.1";
 
 struct Cluster {
     api: ObjectsClient<Channel>,
@@ -84,11 +83,9 @@ impl Cluster {
         sys.set_main_rules(&format!("{}\n", legion_net::lb::HOOKS.join("\n")));
         sys.zfs_create("tank/legion", &[]).unwrap();
         let rt = Arc::new(FakeRuntime::new(sys.clone()));
-        rt.add_image(INFRA);
         let mut config = AgentConfig::new("n1", dir.path().join("tasks"));
         config.drain = Duration::ZERO;
         config.zfs_root = Some("tank/legion".into());
-        config.infra_image = INFRA.into();
         config.resync = Duration::from_millis(100);
         config.builder.command = vec![stand_in_builder(dir.path())];
         config.builder.pkg = vec![stand_in_pkg(dir.path())];
@@ -880,10 +877,10 @@ spec:
     let n1 = &nodes[0];
     assert_eq!((n1.node.as_str(), n1.error.as_str()), ("n1", ""), "{n1:?}");
     // What `legion doctor` checks, each with its state and need.
-    let pf = n1.findings.iter().find(|f| f.id == "module.pf");
-    let pf = pf.unwrap_or_else(|| panic!("{n1:?}"));
-    assert_eq!(pf.need, "required");
-    assert!(!pf.state.is_empty());
+    let nft = n1.findings.iter().find(|f| f.id == "module.nf_tables");
+    let nft = nft.unwrap_or_else(|| panic!("{n1:?}"));
+    assert_eq!(nft.need, "required");
+    assert!(!nft.state.is_empty());
     let missing = cluster
         .diagnose(DiagnoseRequest { node: "n9".into() })
         .await

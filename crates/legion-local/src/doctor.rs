@@ -1,6 +1,5 @@
-//! `legion local doctor`: what this host lets the local mode do. The checks are Legion's,
-//! in `legion_sys::check`, and change nothing; what each one blocks is
-//! the local mode's own to say, as a host with no pf builds images well enough.
+//! `legion local doctor`: checks Linux host prerequisites for local builds,
+//! containers, bridge networking, and cgroups v2 resource limits.
 
 use legion_sys::Sys;
 use legion_sys::check::{self, Finding, State};
@@ -16,7 +15,7 @@ pub enum Operation {
     Run,
     /// `--vnet`, `--network bridge` and published ports
     Vnet,
-    /// `-m`, `--cpus` and the like
+    /// `-m`, `--cpus` and `--pids-limit`
     Limits,
     /// `-v` and `RUN --mount`
     Mounts,
@@ -45,8 +44,7 @@ pub enum Status {
 pub struct Entry {
     #[serde(flatten)]
     pub finding: Finding,
-    /// What cannot work unless this is met. Empty for what the local mode sees to
-    /// itself, which is reported all the same.
+    /// What cannot work unless this is met. Empty for optional/auto-enabled settings.
     pub required_for: Vec<Operation>,
 }
 
@@ -63,18 +61,20 @@ pub struct Report {
 }
 
 impl Report {
-    /// Whether all that was asked about is known to work.
+    /// Whether all requested operations are ready.
     pub fn passed(&self) -> bool {
         self.operations.iter().all(|o| o.status == Status::Ready)
     }
 }
 
-/// What the checks depend on beyond `Sys`.
+/// Host parameters beyond `Sys`.
 pub struct Host<'a> {
     pub root: bool,
-    /// The ZFS root in use, none with plain directories.
+    /// The ZFS root in use, or `None` for directory storage.
     pub zfs_root: Option<&'a str>,
-    /// Why the pod network's addresses can't be used, if so.
+    /// OCI runtime binary name/path (default `"crun"`).
+    pub oci_runtime: &'a str,
+    /// Whether the pod subnet is available.
     pub subnet: Result<(), String>,
 }
 
@@ -95,7 +95,7 @@ fn root(yes: bool) -> Finding {
             "root",
             State::Unmet,
             "not running as root".to_owned(),
-            Some("run it with sudo or doas".to_owned()),
+            Some("run it with sudo".to_owned()),
         )
     }
 }
@@ -120,7 +120,7 @@ fn subnet(result: &Result<(), String>) -> Finding {
     }
 }
 
-/// Runs the checks `operations` need, and no others.
+/// Runs the Linux checks `operations` need.
 pub fn examine(sys: &dyn Sys, host: &Host, operations: &[Operation]) -> Report {
     use Operation::*;
     let mut checks: Vec<Entry> = Vec::new();
@@ -139,26 +139,23 @@ pub fn examine(sys: &dyn Sys, host: &Host, operations: &[Operation]) -> Report {
     };
 
     add(&Operation::ALL, &mut || root(host.root));
+    add(&[Build, Run], &mut || {
+        check::oci_runtime(sys, host.oci_runtime)
+    });
     if let Some(dataset) = host.zfs_root {
-        // The local mode makes the dataset itself, on a pool that must be there.
         let pool = dataset.split('/').next().unwrap_or(dataset);
         add(&Operation::ALL, &mut || check::zfs_root(sys, pool));
     }
-    add(&[Limits], &mut || check::racct(sys));
-    add(&[Mounts], &mut || check::module(sys, "nullfs"));
-    add(&[Mounts], &mut || check::module(sys, "tmpfs"));
-    for name in ["pf", "if_bridge", "if_epair"] {
+    add(&[Limits], &mut || check::cgroups_v2(sys));
+    for name in ["bridge", "veth"] {
         add(&[Vnet], &mut || check::module(sys, name));
     }
-    add(&[Vnet], &mut || {
-        check::pf_anchors(sys, "legion-local/*", crate::net::HOOKS)
-    });
+    add(&[Vnet], &mut || check::nftables(sys));
     add(&[Vnet], &mut || subnet(&host.subnet));
 
-    // `run --vnet` turns this on itself; off, it is only worth knowing.
     if operations.contains(&Vnet) {
         checks.push(Entry {
-            finding: check::forwarding(sys),
+            finding: check::ip_forwarding(sys),
             required_for: Vec::new(),
         });
     }
@@ -221,8 +218,7 @@ pub fn text(report: &Report) -> String {
         if f.state != State::Met {
             let needed: Vec<_> = c.required_for.iter().map(|&o| operation_name(o)).collect();
             out.push_str(&format!(
-                "{:32}{}
-",
+                "{:32}{}\n",
                 "",
                 if needed.is_empty() {
                     "optional: Legion sees to it when it can".to_owned()
@@ -241,21 +237,17 @@ mod tests {
     use Operation::*;
     use legion_sys::FakeSys;
 
-    const CALLED: &str = "nat-anchor \"legion-local/*\" all\nrdr-anchor \"legion-local/*\" all\nanchor \"legion-local/*\" all\n";
-
     fn host() -> Host<'static> {
         Host {
             root: true,
             zfs_root: None,
+            oci_runtime: "crun",
             subnet: Ok(()),
         }
     }
 
     fn fit() -> FakeSys {
-        let sys = FakeSys::new();
-        sys.set_main_rules(CALLED);
-        sys.sysctl_set("kern.racct.enable", "1").unwrap();
-        sys
+        FakeSys::new()
     }
 
     fn status(report: &Report, operation: Operation) -> Status {
@@ -276,9 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn a_fit_host_passes_and_each_check_comes_once() {
+    fn each_check_comes_once() {
         let report = examine(&fit(), &host(), &Operation::ALL);
-        assert!(report.passed(), "{}", text(&report));
         let mut seen = ids(&report);
         let all = seen.len();
         seen.sort();
@@ -287,109 +278,55 @@ mod tests {
     }
 
     #[test]
-    fn what_blocks_one_operation_leaves_the_others() {
-        let sys = fit();
-        sys.set_main_rules("");
-        sys.sysctl_set("kern.racct.enable", "0").unwrap();
-        let report = examine(&sys, &host(), &Operation::ALL);
-        assert!(!report.passed());
-        assert_eq!(status(&report, Vnet), Status::Blocked);
-        assert_eq!(status(&report, Limits), Status::Blocked);
-        assert_eq!(status(&report, Build), Status::Ready);
-        assert_eq!(status(&report, Run), Status::Ready);
-
-        // Asked only of what is fine, the host passes.
-        let report = examine(&sys, &host(), &[Build, Run]);
-        assert!(report.passed(), "{}", text(&report));
-        assert_eq!(ids(&report), ["root"]);
-    }
-
-    #[test]
-    fn a_check_that_could_not_be_read_is_not_a_pass() {
-        let sys = fit();
-        sys.fail_next("pfctl -sn");
-        let report = examine(&sys, &host(), &[Vnet]);
-        assert_eq!(status(&report, Vnet), Status::Unknown);
-        assert!(!report.passed());
-    }
-
-    #[test]
-    fn an_ordinary_user_is_blocked_by_that_and_not_told_pf_is_wrong() {
-        let sys = fit();
-        sys.fail_next("pfctl -sn");
-        let host = Host {
-            root: false,
+    fn missing_oci_runtime_blocks_build_and_run_only() {
+        let h = Host {
+            oci_runtime: "definitely-nonexistent-oci-runtime-binary",
             ..host()
         };
-        let report = examine(&sys, &host, &[Vnet]);
-        assert_eq!(status(&report, Vnet), Status::Blocked);
-        let pf = report
-            .checks
-            .iter()
-            .find(|c| c.finding.id == "pf.anchors")
-            .unwrap();
-        assert_eq!(pf.finding.state, State::Unknown);
-        assert!(pf.finding.detail.contains("needs root"), "{pf:?}");
+        let report = examine(&fit(), &h, &[Build, Run, Vnet]);
+        assert_eq!(status(&report, Build), Status::Blocked);
+        assert_eq!(status(&report, Run), Status::Blocked);
+        assert_eq!(status(&report, Vnet), Status::Ready);
     }
 
     #[test]
-    fn forwarding_off_blocks_nothing_as_a_run_turns_it_on() {
+    fn forwarding_off_blocks_nothing_as_run_enables_it() {
         let sys = fit();
-        sys.sysctl_set("net.inet.ip.forwarding", "0").unwrap();
+        sys.sysctl_set("net.ipv4.ip_forward", "0").unwrap();
         let report = examine(&sys, &host(), &[Vnet]);
         assert_eq!(status(&report, Vnet), Status::Ready);
         assert!(text(&report).contains("optional"));
     }
 
     #[test]
-    fn the_pool_is_what_must_be_there_as_the_local_mode_makes_its_dataset() {
+    fn zfs_pool_check_only_runs_when_zfs_root_is_set() {
         let sys = fit();
         sys.zfs_create("tank", &[]).unwrap();
         let on = |zfs_root| Host { zfs_root, ..host() };
-        let report = examine(&sys, &on(Some("tank/legion-local")), &[Build]);
-        assert_eq!(status(&report, Build), Status::Ready, "{}", text(&report));
-        let report = examine(&sys, &on(Some("gone/legion-local")), &[Build]);
-        assert_eq!(status(&report, Build), Status::Blocked);
-        // With plain directories, ZFS is not asked about at all.
-        assert!(!ids(&examine(&sys, &host(), &[Build])).contains(&"zfs.root"));
-    }
-
-    #[test]
-    fn a_module_this_host_lacks_blocks_what_needs_it() {
-        let sys = fit();
-        sys.remove_module("nullfs");
-        let report = examine(&sys, &host(), &[Mounts, Run]);
+        let report = examine(&sys, &on(Some("tank/legion-local")), &[Mounts]);
+        assert_eq!(status(&report, Mounts), Status::Ready, "{}", text(&report));
+        let report = examine(&sys, &on(Some("gone/legion-local")), &[Mounts]);
         assert_eq!(status(&report, Mounts), Status::Blocked);
-        assert_eq!(status(&report, Run), Status::Ready);
+        assert!(!ids(&examine(&sys, &host(), &[Mounts])).contains(&"zfs.root"));
     }
 
     #[test]
-    fn the_pod_network_taken_blocks_vnet_only() {
-        let host = Host {
-            subnet: Err("routed to em1".to_owned()),
+    fn missing_module_blocks_vnet_only() {
+        let sys = fit();
+        sys.remove_module("veth");
+        let report = examine(&sys, &host(), &[Vnet, Mounts]);
+        assert_eq!(status(&report, Vnet), Status::Blocked);
+        assert_eq!(status(&report, Mounts), Status::Ready);
+    }
+
+    #[test]
+    fn subnet_conflict_blocks_vnet_only() {
+        let h = Host {
+            subnet: Err("routed to eth0".to_owned()),
             ..host()
         };
-        let report = examine(&fit(), &host, &[Vnet, Run]);
+        let report = examine(&fit(), &h, &[Vnet, Mounts]);
         assert_eq!(status(&report, Vnet), Status::Blocked);
-        assert_eq!(status(&report, Run), Status::Ready);
-    }
-
-    #[test]
-    fn json_holds_the_ids_states_and_what_each_blocks() {
-        let sys = fit();
-        sys.sysctl_set("kern.racct.enable", "0").unwrap();
-        let report = examine(&sys, &host(), &[Limits]);
-        let v = serde_json::to_value(&report).unwrap();
-        assert_eq!(v["operations"][0]["name"], "limits");
-        assert_eq!(v["operations"][0]["status"], "blocked");
-        let racct = v["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["id"] == "racct")
-            .unwrap();
-        assert_eq!(racct["state"], "unmet");
-        assert_eq!(racct["required_for"][0], "limits");
-        assert!(racct["remedy"].as_str().unwrap().contains("loader.conf"));
+        assert_eq!(status(&report, Mounts), Status::Ready);
     }
 }

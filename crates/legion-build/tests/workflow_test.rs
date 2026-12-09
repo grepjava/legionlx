@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use legion_build::Reference;
 use legion_build::build::{BuildBackend, BuildOptions, build};
 use legion_build::init::{InitOptions, Template, scaffold};
 use legion_build::registry::{Client, Credentials, sha256};
-use legion_build::runtime::{Config, JailRuntime};
+use legion_build::runtime::{Config, CrunRuntime, DEFAULT_OCI_RUNTIME};
 use legion_build::sys::FakeSys;
 
 mod common;
@@ -74,13 +75,14 @@ CMD ["--serve"]
     let client = Client::new().unwrap().plain_http(&registry_host);
     let store_dir = tmp.path().join("store1");
     let store = Arc::new(legion_build::store::open(sys.clone(), None, &store_dir, client).unwrap());
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers1"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -245,13 +247,14 @@ async fn manifest_push_publishes_one_image_per_platform() {
         let store = Arc::new(
             legion_build::store::open(sys.clone(), None, &tmp.path().join(dir), client).unwrap(),
         );
-        let runtime = JailRuntime::new(
+        let runtime = CrunRuntime::new(
             sys,
             store.clone(),
             Config {
                 state_dir: tmp.path().join(format!("{dir}-containers")),
                 dataset: None,
-                shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+                shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+                oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
                 prune_images: false,
             },
         )
@@ -412,13 +415,14 @@ ADD --checksum={sum} http://127.0.0.1:{}/files/data.bin /dl/
     let store = Arc::new(
         legion_build::store::open(sys.clone(), None, &tmp.path().join("store"), client).unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -783,7 +787,7 @@ ADD --checksum={sum} http://127.0.0.1:{}/files/data.bin /dl/
     for (cf, msg) in [
         (
             "FROM --platform=linux/riscv64 scratch\n",
-            "Legion builds for freebsd/",
+            "Legion builds for linux/",
         ),
         (
             &format!(
@@ -823,13 +827,14 @@ async fn cache_trim_drops_least_recently_used_layers() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -937,13 +942,14 @@ async fn registry_cache_carries_steps_to_another_store() {
             )
             .unwrap(),
         );
-        let runtime = JailRuntime::new(
+        let runtime = CrunRuntime::new(
             sys,
             store.clone(),
             Config {
                 state_dir: tmp.path().join(dir).join("containers"),
                 dataset: None,
-                shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+                shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+                oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
                 prune_images: false,
             },
         )
@@ -1070,13 +1076,14 @@ async fn pushed_images_are_signed_and_verified() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -1224,13 +1231,14 @@ async fn copy_follows_links_only_inside_the_root() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -1389,13 +1397,14 @@ async fn config_instructions_follow_docker() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -1567,13 +1576,14 @@ async fn a_build_takes_only_the_stages_its_target_needs() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )
@@ -1639,13 +1649,14 @@ async fn prune_images_removes_what_no_container_uses() {
         )
         .unwrap(),
     );
-    let runtime = JailRuntime::new(
+    let runtime = CrunRuntime::new(
         sys,
         store.clone(),
         Config {
             state_dir: tmp.path().join("containers"),
             dataset: None,
-            shim: vec![OsString::from("legion"), OsString::from("jail-shim")],
+            shim: vec![OsString::from("legion"), OsString::from("crun-shim")],
+            oci_runtime: PathBuf::from(DEFAULT_OCI_RUNTIME),
             prune_images: false,
         },
     )

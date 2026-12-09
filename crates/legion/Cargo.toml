@@ -20,8 +20,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 legion-agent.workspace = true
 legion-api.workspace = true
 legion-build.workspace = true
+legion-crun.workspace = true
 legion-image.workspace = true
-legion-jail.workspace = true
 legion-local.workspace = true
 legion-pki.workspace = true
 legion-manager.workspace = true

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
     Carp, CarpState, CgroupLimits, CgroupUsage, Dataset, DatasetSpace, Destination, Epair, Error,
-    IfConfig, IpNet, Ipv6Net, IscsiSession, Jail, JailMemory, KldState, PfConn, PfState, PoolIo,
+    IfConfig, IpNet, Ipv6Net, IscsiSession, Jail, KldState, PfConn, PfState, PoolIo,
     RctlRule, Result, Sys, WgPeer,
 };
 
@@ -679,9 +679,6 @@ impl<R: Runner> Sys for Shell<R> {
         Err(unsupported("rctl"))
     }
 
-    fn jail_memory(&self, _jails: &[String]) -> Result<BTreeMap<String, JailMemory>> {
-        Err(unsupported("jail_memory"))
-    }
 
     fn kill(&self, pid: u32) -> Result<()> {
         let a = vec!["-KILL".to_owned(), pid.to_string()];

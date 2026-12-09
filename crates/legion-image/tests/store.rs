@@ -255,9 +255,9 @@ async fn pulls_share_layers_and_removal_waits_for_containers() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     {
         let mut r = registry.lock().unwrap();
-        r.image("team/app", "1", "freebsd", &[base.clone(), app.clone()]);
-        r.image("team/other", "1", "freebsd", &[base.clone(), other.clone()]);
-        r.image("team/linux", "1", "linux", std::slice::from_ref(&base));
+        r.image("team/app", "1", "linux", &[base.clone(), app.clone()]);
+        r.image("team/other", "1", "linux", &[base.clone(), other.clone()]);
+        r.image("team/freebsd", "1", "freebsd", std::slice::from_ref(&base));
     }
     let addr = serve(registry.clone()).await;
     let t = tempfile::tempdir().unwrap();
@@ -342,11 +342,11 @@ async fn pulls_share_layers_and_removal_waits_for_containers() {
 
     // Only images for this node's OS.
     let e = s
-        .pull(&format!("{addr}/team/linux:1"), None, "t")
+        .pull(&format!("{addr}/team/freebsd:1"), None, "t")
         .await
         .unwrap_err();
-    assert!(e.to_string().contains("no image for freebsd"), "{e}");
-    assert!(!s.runs("linux"));
+    assert!(e.to_string().contains("this node runs linux"), "{e}");
+    assert!(!s.runs("freebsd"));
     let e = s
         .pull(&format!("{addr}/team/none:1"), None, "t")
         .await
@@ -364,7 +364,7 @@ async fn indexes_of_indexes_and_entries_without_a_platform_are_followed() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     {
         let mut r = registry.lock().unwrap();
-        r.image("team/app", "1", "freebsd", std::slice::from_ref(&base));
+        r.image("team/app", "1", "linux", std::slice::from_ref(&base));
         r.wrapped("team/app", "wrapped", "1");
         r.wrapped("team/app", "twice", "wrapped");
         r.wrapped("team/app", "deep", "twice");
@@ -398,7 +398,7 @@ async fn an_interrupted_layer_is_made_again() {
     registry
         .lock()
         .unwrap()
-        .image("team/base", "1", "freebsd", std::slice::from_ref(&base));
+        .image("team/base", "1", "linux", std::slice::from_ref(&base));
     let addr = serve(registry).await;
     let t = tempfile::tempdir().unwrap();
     let client = Client::new().unwrap().plain_http(&addr);
@@ -426,8 +426,8 @@ async fn private_images_are_for_those_who_pulled_them() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     {
         let mut r = registry.lock().unwrap();
-        r.image("team/secret", "1", "freebsd", std::slice::from_ref(&base));
-        r.image("team/open", "1", "freebsd", std::slice::from_ref(&base));
+        r.image("team/secret", "1", "linux", std::slice::from_ref(&base));
+        r.image("team/open", "1", "linux", std::slice::from_ref(&base));
         r.private.insert("team/secret".into(), "bot:pw".into());
     }
     let addr = serve(registry.clone()).await;
@@ -492,7 +492,7 @@ async fn tampered_layers_are_refused() {
     {
         let mut r = registry.lock().unwrap();
         // The layer's bytes changed but not its digest: the blob check.
-        r.image("team/blob", "1", "freebsd", std::slice::from_ref(&base));
+        r.image("team/blob", "1", "linux", std::slice::from_ref(&base));
         let blob = digest(&base.0);
         let tampered = layer(&[("etc/base", "evil")]).0;
         r.files
@@ -500,7 +500,7 @@ async fn tampered_layers_are_refused() {
         // A layer whose contents are not its diff_id (another layer's,
         // claimed to share it): the diff_id check.
         let claimed = (layer(&[("etc/base", "evil")]).0, base.1.clone());
-        r.image("team/diff", "1", "freebsd", &[claimed]);
+        r.image("team/diff", "1", "linux", &[claimed]);
     }
     let t = tempfile::tempdir().unwrap();
     let sys = Arc::new(FakeSys::new());
@@ -536,7 +536,7 @@ async fn imports_an_oci_layout() {
         std::fs::write(blobs.join(&d[7..]), data).unwrap();
         d
     };
-    let config = serde_json::to_vec(&json!({"os": "freebsd",
+    let config = serde_json::to_vec(&json!({"os": "linux",
         "config": {"Cmd": ["/bin/sh"]}, "rootfs": {"diff_ids": [base.1]}}))
     .unwrap();
     let cfg = put(&config);
@@ -738,7 +738,7 @@ async fn an_export_keeps_the_config_as_pulled() {
     registry
         .lock()
         .unwrap()
-        .image("team/app", "1", "freebsd", std::slice::from_ref(&base));
+        .image("team/app", "1", "linux", std::slice::from_ref(&base));
     let addr = serve(registry).await;
     let t = tempfile::tempdir().unwrap();
     let sys = Arc::new(FakeSys::new());
@@ -763,12 +763,12 @@ async fn a_blob_for_a_layer_already_here_is_checked_before_it_is_kept() {
     let registry = Arc::new(Mutex::new(Registry::default()));
     {
         let mut r = registry.lock().unwrap();
-        r.image("team/app", "1", "freebsd", std::slice::from_ref(&base));
+        r.image("team/app", "1", "linux", std::slice::from_ref(&base));
         // Another blob, named as the base layer's contents.
         r.image(
             "team/forged",
             "1",
-            "freebsd",
+            "linux",
             &[(other.0.clone(), base.1.clone())],
         );
     }

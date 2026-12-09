@@ -1,6 +1,6 @@
 [package]
 name = "legion-local"
-description = "Local standalone FreeBSD jail runtime, image store, network, and host checks"
+description = "Local standalone Linux OCI container runtime, image store, network, and host checks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ publish = false
 base64.workspace = true
 clap.workspace = true
 legion-api.workspace = true
+legion-crun.workspace = true
 legion-image.workspace = true
-legion-jail.workspace = true
 legion-net.workspace = true
 legion-runtime.workspace = true
 legion-sys.workspace = true

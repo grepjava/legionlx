@@ -156,17 +156,11 @@ pub fn check_image(config: &ImageConfig, rootfs: Option<&Path>) -> CheckReport {
 
     // 1. OS & architecture check
     match config.os.as_str() {
-        "" | "freebsd" => {}
-        "linux" => {
-            report.warn(
-                "LEGION004",
-                "image targets `linux`; Legion nodes require `legion daemon --linux` and Linux ABI kernel modules to run it",
-            );
-        }
+        "" | "linux" => {}
         other => {
             report.error(
                 "LEGION005",
-                format!("unsupported image OS {other:?}; Legion only runs `freebsd` (and `linux` with `--linux`)"),
+                format!("unsupported image OS {other:?}; Legion only runs `linux` images"),
             );
         }
     }
@@ -399,7 +393,7 @@ mod tests {
 
         let good_cfg = ImageConfig {
             architecture: "amd64".to_owned(),
-            os: "freebsd".to_owned(),
+            os: "linux".to_owned(),
             config: Config {
                 cmd: vec!["/bin/sh".to_owned()],
                 user: "nobody".to_owned(),

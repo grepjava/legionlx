@@ -40,7 +40,6 @@ mod ingress_controls;
 mod ingress_metrics;
 mod logins;
 mod logsinks;
-mod memory;
 pub mod metrics;
 mod output;
 pub mod pod;
@@ -64,10 +63,9 @@ pub use runtime::Runtime;
 use crate::pod::{LABEL_NODE, LABEL_TASK};
 use crate::task::{Ctx, Msg};
 
-/// Modules the node needs: bridges and epairs for pod networking, WireGuard
-/// between nodes, pf for services and policy. Jails cannot load them on
-/// demand.
-pub const MODULES: [&str; 4] = ["if_bridge", "if_epair", "if_wg", "pf"];
+/// Linux kernel modules the node needs: bridges and veth pairs for pod
+/// networking, WireGuard between nodes, and nftables for services and policy.
+pub const MODULES: [&str; 4] = ["bridge", "veth", "wireguard", "nf_tables"];
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -106,8 +104,6 @@ pub struct AgentConfig {
     /// How often heartbeats carry what the node's tasks use, for the
     /// autoscaler.
     pub usage_period: Duration,
-    /// How often containers with a memory limit are measured against it.
-    pub memory_check: Duration,
     /// Where the ingress proxy listens for HTTP, if anywhere.
     pub ingress: Option<std::net::SocketAddr>,
     /// Where it listens for HTTPS, for routes with `tls`, if anywhere.
@@ -169,7 +165,7 @@ impl AgentConfig {
         let lease = files_dir.with_file_name("lease");
         AgentConfig {
             node: node.to_owned(),
-            infra_image: "docker.io/freebsd/freebsd-runtime:15.1".to_owned(),
+            infra_image: String::new(),
             resync: Duration::from_secs(30),
             volumes_dir: files_dir.with_file_name("volumes"),
             files_dir,
@@ -184,7 +180,6 @@ impl AgentConfig {
             wireguard: None,
             drain: Duration::from_secs(2),
             usage_period: Duration::from_secs(15),
-            memory_check: Duration::from_secs(1),
             ingress: None,
             ingress_tls: None,
             load_balancer_interface: None,
@@ -199,7 +194,6 @@ pub struct Agent<R, C> {
     ctx: Ctx<R, C>,
     resync: Duration,
     usage_period: Duration,
-    memory_check: Duration,
     ingress: Option<std::net::SocketAddr>,
     ingress_tls: Option<std::net::SocketAddr>,
     wireguard: Option<WireGuardConfig>,
@@ -241,7 +235,6 @@ impl<R: Runtime, C: Control> Agent<R, C> {
                 net: Arc::default(),
                 ips: Arc::default(),
                 guarding: Arc::new(policing::Guarding::new()),
-                memory: Arc::default(),
                 no_limits: false,
                 platform: Default::default(),
                 drain: config.drain,
@@ -249,7 +242,6 @@ impl<R: Runtime, C: Control> Agent<R, C> {
             },
             resync: config.resync,
             usage_period: config.usage_period,
-            memory_check: config.memory_check,
             ingress: config.ingress,
             ingress_tls: config.ingress_tls,
             wireguard: config.wireguard,
@@ -268,6 +260,7 @@ impl<R: Runtime, C: Control> Agent<R, C> {
             node: self.ctx.node.clone(),
             zfs_root: self.ctx.zfs_root.clone(),
             build_root: self.builder.zfs_root(),
+            prev_cpu: Default::default(),
         }
     }
 
@@ -275,16 +268,16 @@ impl<R: Runtime, C: Control> Agent<R, C> {
     pub async fn run(self, mut status: NodeStatus, shutdown: impl Future<Output = ()> + Send) {
         tokio::pin!(shutdown);
         let mut ctx = self.ctx;
-        // rctl needs racct, a loader tunable: without it, limits cannot
-        // hold, and pods with them go to other nodes.
-        let racct = task::blocking(&ctx.sys, legion_sys::check::racct).await;
-        ctx.no_limits = racct.state != legion_sys::check::State::Met;
+        // Resource limits require unified cgroups v2 with cpu, memory, and
+        // pids controllers enabled; without them, pods with limits go elsewhere.
+        let cgroups = task::blocking(&ctx.sys, legion_sys::check::cgroups_v2).await;
+        ctx.no_limits = cgroups.state != legion_sys::check::State::Met;
         if ctx.no_limits {
             tracing::warn!(
                 "{}: containers' limits cannot hold here, so pods with limits run on other \
                  nodes ({})",
-                racct.detail,
-                racct.remedy.as_deref().unwrap_or("see legion doctor")
+                cgroups.detail,
+                cgroups.remedy.as_deref().unwrap_or("see legion doctor")
             );
         }
         status.platform.no_limits = ctx.no_limits;
@@ -416,6 +409,7 @@ impl<R: Runtime, C: Control> Agent<R, C> {
                 node: ctx.node.clone(),
                 zfs_root: ctx.zfs_root.clone(),
                 build_root: self.builder.zfs_root(),
+                prev_cpu: Default::default(),
             };
             supervised("heartbeats", None, move || {
                 heartbeats(
@@ -636,12 +630,6 @@ impl<R: Runtime, C: Control> Agent<R, C> {
                 )
             })
         };
-        let memory = {
-            let (sys, memory, every) = (ctx.sys.clone(), ctx.memory.clone(), self.memory_check);
-            supervised("memory", None, move || {
-                memory::enforce(sys.clone(), memory.clone(), every)
-            })
-        };
 
         let quotas = {
             let (ctx, assigned, every) = (ctx.clone(), assignments.clone(), self.resync);
@@ -803,7 +791,6 @@ impl<R: Runtime, C: Control> Agent<R, C> {
         // Rules, tables and peers stay: the pods keep running and talking.
         lb.abort();
         policy.abort();
-        memory.abort();
         quotas.abort();
         if let Some(mesh) = mesh {
             mesh.abort();

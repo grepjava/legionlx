@@ -17,7 +17,7 @@ use crate::containerfile::{
 use crate::layer::{self, TreeState};
 use crate::oci::{self, Descriptor, History, ImageConfig};
 use crate::registry::{Credentials, sha256};
-use crate::runtime::{JailRuntime, Step, StepMount, StepNetwork};
+use crate::runtime::{CrunRuntime, Step, StepMount, StepNetwork};
 use crate::store::{CachedLayer, CachedStep, Image, Pin, StorageMode, Store, chain_ids, hex_of};
 use crate::{Error, Reference, users};
 
@@ -126,7 +126,7 @@ pub fn check_stored(store: &Store, image: &Image) -> Result<CheckReport, Error> 
 
 pub async fn build(
     store: &Arc<Store>,
-    runtime: &JailRuntime,
+    runtime: &CrunRuntime,
     opts: &BuildOptions,
 ) -> Result<BuildResult, Error> {
     let cf_path = match &opts.containerfile {
@@ -179,12 +179,12 @@ pub async fn build(
 
     // Docker's automatic platform args, known to `FROM` and to an `ARG`
     // without a default. Legion builds for this host's platform only.
-    let platform = format!("freebsd/{}", oci::arch());
+    let platform = format!("linux/{}", oci::arch());
     let predefined: BTreeMap<String, String> = [
         ("BUILDPLATFORM", platform.as_str()),
         ("TARGETPLATFORM", platform.as_str()),
-        ("BUILDOS", "freebsd"),
-        ("TARGETOS", "freebsd"),
+        ("BUILDOS", "linux"),
+        ("TARGETOS", "linux"),
         ("BUILDARCH", oci::arch()),
         ("TARGETARCH", oci::arch()),
     ]
@@ -442,7 +442,7 @@ struct BuildEnv<'a> {
     store: &'a Arc<Store>,
     pin: &'a Pin,
     opts: &'a BuildOptions,
-    runtime: &'a JailRuntime,
+    runtime: &'a CrunRuntime,
     ignore: &'a IgnoreMatcher,
     /// `--build-arg` values over Docker's automatic ones.
     build_args: &'a BTreeMap<String, String>,
@@ -553,7 +553,7 @@ async fn build_stage(
             dataset,
             config: ImageConfig {
                 architecture: oci::arch().to_owned(),
-                os: "freebsd".to_owned(),
+                os: "linux".to_owned(),
                 ..Default::default()
             },
             layers: Vec::new(),
@@ -599,7 +599,7 @@ async fn build_stage(
         store.prepare_rootfs(&base_img, &stage_root, dataset.as_deref())?;
         let mut cfg = base_img.config.clone();
         if cfg.os.is_empty() {
-            cfg.os = "freebsd".to_owned();
+            cfg.os = "linux".to_owned();
         }
         if cfg.architecture.is_empty() {
             cfg.architecture = oci::arch().to_owned();
@@ -750,7 +750,7 @@ fn check_platform(
     if let Some(p) = &stage.platform {
         let p = expand_word(p, from_vars);
         let mut parts = p.split('/');
-        if parts.next() != Some("freebsd") || parts.next() != Some(oci::arch()) {
+        if parts.next() != Some("linux") || parts.next() != Some(oci::arch()) {
             return Err(Error::Build(format!(
                 "line {}: FROM --platform={p}: Legion builds for {platform}, this host's platform",
                 stage.line
@@ -1069,9 +1069,7 @@ async fn execute_instruction(
                     let name: String = std::iter::once("legion_build_".to_owned())
                         .chain(id.iter().map(|b| format!("{b:02x}")))
                         .collect();
-                    let sys = &**store.sys();
-                    // Taken away again however the step ends.
-                    let limited = crate::runtime::limited(sys, &name, &opts.limits)?;
+                    let limits = opts.limits.to_resource_limits(opts.cpuset.clone());
                     let code = runtime
                         .run_step(&Step {
                             name: &name,
@@ -1088,10 +1086,9 @@ async fn execute_instruction(
                             },
                             params: &opts.jail_params,
                             cpuset: opts.cpuset.as_deref(),
+                            limits,
                         })
-                        .await;
-                    drop(limited);
-                    let code = code?;
+                        .await?;
                     if code != 0 {
                         return Err(Error::Build(format!(
                             "RUN command {:?} exited with status {code}",
@@ -1207,7 +1204,7 @@ impl RunMounts {
                         out.key
                             .push_str(&format!(" mode={mode:o} uid={uid} gid={gid}"));
                     }
-                    out.mounts.push(StepMount::Nullfs {
+                    out.mounts.push(StepMount::Bind {
                         source: dir,
                         target: target.clone(),
                         read_only: *read_only,
@@ -1302,7 +1299,7 @@ impl RunMounts {
                     };
                     out.key
                         .push_str(&format!("\0bind {source} {target} {rw} {contents}"));
-                    out.mounts.push(StepMount::Nullfs {
+                    out.mounts.push(StepMount::Bind {
                         source: src,
                         target: target.clone(),
                         read_only: !rw,
@@ -1333,7 +1330,7 @@ impl RunMounts {
                         out.key
                             .push_str(&format!(" mode={mode:o} uid={uid} gid={gid}"));
                     }
-                    out.mounts.push(StepMount::Nullfs {
+                    out.mounts.push(StepMount::Bind {
                         source: scratch,
                         target: target.clone(),
                         read_only: true,
@@ -2476,7 +2473,7 @@ pub(crate) fn resolve_in_jail(
     path: &str,
     follow_last: bool,
 ) -> Result<PathBuf, Error> {
-    legion_jail::inroot::resolve(root, path, follow_last).map_err(|e| {
+    legion_crun::inroot::resolve(root, path, follow_last).map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidInput {
             Error::Build(format!("path {path:?}: too many links"))
         } else {

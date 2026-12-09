@@ -1,5 +1,5 @@
-//! `legion-local`: standalone FreeBSD jail runtime, local OCI image store,
-//! bridge networking, registry auth, and host checks.
+//! `legion-local`: standalone Linux OCI container runtime (`crun`), local OCI
+//! image store, bridge networking, registry auth, and host checks.
 
 pub mod auth;
 pub mod doctor;
@@ -8,12 +8,12 @@ pub mod net;
 pub mod runtime;
 pub mod store;
 
+pub use legion_crun::{log, shim, state, users};
 pub use legion_image::oci;
 pub use legion_image::{
     CLUSTER_REGISTRY, Client, ClusterRegistryConfig, ClusterRegistryHandle, Credentials, Reference,
     registry_of,
 };
-pub use legion_jail::{log, shim, state, users};
 pub use oci::{Config, ImageConfig};
 pub use store::{Image, StorageMode, Store, chain_ids};
 
