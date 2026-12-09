@@ -6,8 +6,8 @@
 //! do `legion local verify --type` and Legion's image policies: reading and
 //! checking them is `legion_image::attest`'s, so both sides make and read the
 //! same bytes. Making and pushing them is the builder's. Provenance is
-//! SLSA's, from a release record, and an SBOM SPDX's, from the image's pkg(8)
-//! database.
+//! SLSA's, from a release record, and an SBOM SPDX's, from the image's
+//! package database (`dpkg`, `apk`, `rpm`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -27,6 +27,7 @@ use crate::sign::{PrivateKey, PublicKey, SIGNATURE_ANNOTATION, add_layer};
 use crate::{Error, Reference};
 
 pub use legion_image::attest::{SLSA_PROVENANCE_1 as PROVENANCE, SPDX as SBOM};
+pub use legion_image::packages::Package;
 
 const BUILD_TYPE: &str = "https://github.com/grepjava/legion/blob/main/docs/RELEASE-RECORD.md";
 const BUILDER: &str = "https://github.com/grepjava/legion";
@@ -139,61 +140,22 @@ pub fn provenance(record: &Record) -> Result<Value, Error> {
     }))
 }
 
-/// A package pkg(8) has registered.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Package {
-    pub name: String,
-    pub version: String,
-    pub origin: String,
-}
-
-/// Rows of name, version and origin, split by tabs.
-fn parse_packages(text: &str) -> Vec<Package> {
-    text.lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            Some(Package {
-                name: fields.next().filter(|n| !n.is_empty())?.to_owned(),
-                version: fields.next()?.to_owned(),
-                origin: fields.next().unwrap_or("").to_owned(),
-            })
-        })
-        .collect()
-}
-
 /// The packages registered in the root filesystem at `root`, or `None` if it
-/// has no pkg(8) database to tell. `pkg query` wants the host's schema, and
-/// refuses an image's older one: this asks for columns all of them have, of
-/// a root that is a copy, as `pkg shell` may write to what it opens.
+/// has no recognized package database (`dpkg`, `apk`, `rpm`).
 pub fn packages(root: &Path) -> Result<Option<Vec<Package>>, Error> {
-    if !root.join("var/db/pkg/local.sqlite").exists() {
-        return Ok(None);
-    }
-    let dbdir = root.join("var/db/pkg");
-    let out = std::process::Command::new("pkg")
-        .arg("-o")
-        .arg(format!("PKG_DBDIR={}", dbdir.display()))
-        .args(["shell", "-separator", "\t"])
-        .arg("select name, version, origin from packages order by name")
-        .output()
-        .map_err(|e| Error::Runtime(format!("running pkg(8) to list packages: {e}")))?;
-    if !out.status.success() {
-        return Err(Error::Runtime(format!(
-            "pkg(8) could not list the image's packages: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(Some(parse_packages(&String::from_utf8_lossy(&out.stdout))))
+    legion_image::packages::from_root(root)
+        .map_err(|e| Error::Runtime(format!("listing image packages: {e}")))
 }
 
 /// What an inventory leaves out: said in the document, so that it does not
 /// read as complete.
 pub fn coverage(packages: Option<&[Package]>) -> String {
     match packages {
-        Some(_) => "Packages registered with pkg(8) only: files put in the image any other \
-                    way are not listed."
+        Some(_) => "Packages registered with the image's package manager (dpkg, apk, rpm) only: \
+                    files put in the image any other way are not listed."
             .to_owned(),
-        None => "NOT AN INVENTORY: the image has no pkg(8) database, so what is in it is unknown."
+        None => "NOT AN INVENTORY: the image has no recognized package database (dpkg, apk, rpm), \
+                 so what is in it is unknown."
             .to_owned(),
     }
 }
@@ -216,14 +178,17 @@ pub fn sbom(name: &str, digest: &str, created: &str, packages: Option<&[Package]
     })];
     for (i, p) in packages.unwrap_or_default().iter().enumerate() {
         let id = format!("SPDXRef-Package-{i}");
-        listed.push(json!({
+        let mut entry = json!({
             "SPDXID": id,
             "name": p.name,
             "versionInfo": p.version,
-            "sourceInfo": format!("FreeBSD ports origin {}", p.origin),
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": false,
-        }));
+        });
+        if !p.origin.is_empty() {
+            entry["sourceInfo"] = json!(format!("package origin {}", p.origin));
+        }
+        listed.push(entry);
         relationships.push(json!({
             "spdxElementId": image,
             "relationshipType": "CONTAINS",
@@ -286,7 +251,7 @@ mod tests {
                 context: "sha256:x".to_owned(),
             }),
             bases: vec![Base {
-                reference: "freebsd:15".to_owned(),
+                reference: "debian:bookworm-slim".to_owned(),
                 config: "sha256:bc".to_owned(),
                 manifest: "sha256:bm".to_owned(),
             }],
@@ -296,14 +261,15 @@ mod tests {
         let definition = &p["buildDefinition"];
         assert_eq!(definition["externalParameters"]["context"], "sha256:x");
         let dependency = &definition["resolvedDependencies"][0];
-        assert_eq!(dependency["name"], "freebsd:15");
+        assert_eq!(dependency["name"], "debian:bookworm-slim");
         assert_eq!(dependency["digest"]["sha256"], "bm");
     }
 
     #[test]
     fn packages_are_read_from_rows() {
-        let got =
-            parse_packages("curl\t8.1\tftp/curl\nbad\n\tno name\t\nzstd\t1.5\tarchivers/zstd\n");
+        let got = legion_image::packages::parse_tsv(
+            "curl\t8.1\tftp/curl\nbad\n\tno name\t\nzstd\t1.5\tarchivers/zstd\n",
+        );
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].origin, "ftp/curl");
     }
@@ -313,7 +279,7 @@ mod tests {
         let curl = [Package {
             name: "curl".to_owned(),
             version: "8.1".to_owned(),
-            origin: "ftp/curl".to_owned(),
+            origin: "curl".to_owned(),
         }];
         let doc = sbom("app", "sha256:abc", "2026-11-06T00:00:00Z", Some(&curl));
         assert_eq!(doc["spdxVersion"], "SPDX-2.3");

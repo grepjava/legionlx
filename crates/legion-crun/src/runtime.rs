@@ -1944,10 +1944,27 @@ impl legion_runtime::Runtime for CrunRuntime {
     }
 
     async fn image_packages(&self, query: &str) -> Result<Option<Vec<(String, String)>>> {
-        let Some(_img) = self.images.find(query).map_err(image_error)? else {
+        let Some(img) = self.images.find(query).map_err(image_error)? else {
             return Ok(None);
         };
-        Ok(Some(Vec::new()))
+        if img.layers.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let images = self.images.clone();
+        let pkgs = tokio::task::spawn_blocking(move || {
+            images.with_files(&img, |root| {
+                legion_image::packages::from_root(root).map_err(legion_image::Error::Io)
+            })
+        })
+        .await
+        .map_err(internal)?
+        .map_err(image_error)?;
+        Ok(Some(
+            pkgs.unwrap_or_default()
+                .into_iter()
+                .map(|p| (p.name, p.version))
+                .collect(),
+        ))
     }
 
     async fn image_details(&self, query: &str) -> Result<Option<legion_runtime::ImageDetails>> {

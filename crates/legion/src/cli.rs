@@ -4294,7 +4294,7 @@ async fn run_image_command(
 fn scan_text(r: &pb::ScanImageResponse) -> String {
     let mut out = format!("{} on {}: ", r.image, r.node);
     if r.packages.is_empty() {
-        out += "no FreeBSD package database: nothing to audit\n";
+        out += "no package database found: nothing to audit\n";
     } else if r.vulnerable.is_empty() {
         out += &format!(
             "{} packages, none with a known vulnerability\n",

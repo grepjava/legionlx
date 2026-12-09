@@ -1,64 +1,73 @@
-#!/usr/libexec/flua
--- A Legion volume plugin: a directory of another host over SSH, mounted
--- with sshfs (the fusefs-sshfs package, and the fusefs kernel module, which
--- it loads). Shared or not as the Volume says: sshfs itself lets several
--- nodes mount one directory.
---
---   plugin:
---     name: sshfs
---     shared: true
---     options: { remote: "backup@files.lan:/srv/shop", identity: /usr/local/etc/legion/ssh/id_ed25519 }
---
--- `identity` is a private key on the node; the host's key must be in
--- root's known_hosts already (StrictHostKeyChecking=yes). `port` is
--- optional. Run by the agent as `sshfs mount DIR` and `sshfs unmount DIR`,
--- with {"namespace", "volume", "options"} as JSON on standard input.
+#!/usr/bin/env python3
+"""Legion volume plugin: mounts a remote directory over SSH using sshfs (FUSE).
 
-local ucl = require("ucl")
+Shared or not as the Volume says: sshfs lets several nodes mount one directory.
 
-local function fail(msg)
-	io.stderr:write(msg, "\n")
-	os.exit(1)
-end
+  plugin:
+    name: sshfs
+    shared: true
+    options: { remote: "backup@files.lan:/srv/shop", identity: /etc/legion/ssh/id_ed25519 }
 
-local function quote(s)
-	return "'" .. (tostring(s):gsub("'", "'\''")) .. "'"
-end
+`identity` is a private key on the node; the host's key must already be in
+root's known_hosts (`StrictHostKeyChecking=yes`). `port` is optional.
+Run by the agent as `sshfs mount DIR` and `sshfs unmount DIR`, with
+{"namespace", "volume", "options"} as JSON on standard input.
+"""
 
-local function run(cmd)
-	if not os.execute(cmd) then
-		fail("failed: " .. cmd)
-	end
-end
+import json
+import re
+import subprocess
+import sys
 
-local op, dir = arg[1], arg[2]
-if (op ~= "mount" and op ~= "unmount") or not dir then
-	fail("usage: sshfs mount|unmount DIR")
-end
-local p = ucl.parser()
-local ok, err = p:parse_string(io.read("a"))
-if not ok then
-	fail("reading the request: " .. tostring(err))
-end
-local o = p:get_object().options or {}
-local path = "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin "
 
-if op == "unmount" then
-	run("/sbin/umount " .. quote(dir))
-	os.exit(0)
-end
-if type(o.remote) ~= "string" or not o.remote:match("^[^%s:]+:.") then
-	fail("options.remote is needed: [user@]host:/path")
-end
-if type(o.identity) ~= "string" or o.identity:sub(1, 1) ~= "/" then
-	fail("options.identity is needed: the private key's absolute path on the node")
-end
-local opts = "allow_other,reconnect,StrictHostKeyChecking=yes,IdentityFile=" .. o.identity
-if o.port ~= nil then
-	if not tostring(o.port):match("^%d+$") then
-		fail("options.port must be a number")
-	end
-	opts = opts .. ",port=" .. tostring(o.port)
-end
-run("/sbin/kldload -n fusefs")
-run(path .. "sshfs -o " .. quote(opts) .. " " .. quote(o.remote) .. " " .. quote(dir))
+def fail(msg: str) -> None:
+    sys.stderr.write(f"{msg}\n")
+    sys.exit(1)
+
+
+def run(cmd: list[str]) -> None:
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        fail(f"failed ({res.returncode}): {' '.join(cmd)}")
+
+
+def main() -> None:
+    if len(sys.argv) < 3 or sys.argv[1] not in ("mount", "unmount"):
+        fail("usage: sshfs mount|unmount DIR")
+    op, target = sys.argv[1], sys.argv[2]
+
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError as e:
+        fail(f"reading the request: {e}")
+    opts = req.get("options") or {}
+
+    if op == "unmount":
+        run(["umount", target])
+        return
+
+    remote = opts.get("remote")
+    if not isinstance(remote, str) or not re.match(r"^[^\s:]+:.", remote):
+        fail("options.remote is needed: [user@]host:/path")
+    identity = opts.get("identity")
+    if not isinstance(identity, str) or not identity.startswith("/"):
+        fail("options.identity is needed: the private key's absolute path on the node")
+
+    mount_opts = [
+        "allow_other",
+        "reconnect",
+        "StrictHostKeyChecking=yes",
+        f"IdentityFile={identity}",
+    ]
+    if "port" in opts and opts["port"] is not None:
+        port = str(opts["port"])
+        if not port.isdigit():
+            fail("options.port must be a number")
+        mount_opts.append(f"port={port}")
+
+    subprocess.run(["modprobe", "-q", "fuse"], check=False)
+    run(["sshfs", "-o", ",".join(mount_opts), remote, target])
+
+
+if __name__ == "__main__":
+    main()

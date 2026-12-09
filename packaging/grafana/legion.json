@@ -4,7 +4,7 @@
   "description": "A Legion cluster: managers, nodes, services, tasks and what they use. Reads the daemons' --metrics-listen endpoints.",
   "tags": [
     "legion",
-    "freebsd"
+    "linux"
   ],
   "editable": true,
   "schemaVersion": 39,

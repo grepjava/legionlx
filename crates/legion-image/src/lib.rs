@@ -1,5 +1,5 @@
-//! OCI images for Legion's jail runtime (DESIGN.md §6.5): references, a
-//! registry client, and a node's store of images as ZFS layers; and for
+//! OCI images for Legion's Linux container runtime (`legion-crun`): references,
+//! a registry client, and a node's store of images as OpenZFS layers; and for
 //! building images (`legion local`), pushing and exporting them, and keeping them
 //! without ZFS.
 
@@ -8,6 +8,7 @@ pub mod cosign;
 pub mod fetch;
 pub mod layer;
 pub mod oci;
+pub mod packages;
 mod reference;
 mod registry;
 mod store;

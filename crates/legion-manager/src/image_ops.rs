@@ -834,7 +834,7 @@ fn audited(json: &str) -> Result<Vec<pb::VulnerablePackage>, serde_json::Error> 
 }
 
 /// The systems a node runs images of, in the order it would pick one.
-const RUNS_ON: &[&str] = &["freebsd", "linux"];
+const RUNS_ON: &[&str] = &["linux", "freebsd"];
 
 /// A node's cached copy of an image, read from its store.
 async fn inspect_node_image(

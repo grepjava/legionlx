@@ -23,9 +23,9 @@ cargo build --release
 cargo test --workspace
 ```
 
-## Install (systemd)
+## Install (systemd, RPM, `.deb`, tarball)
 
-Host configuration templates live in [packaging/linux/](packaging/linux/):
+Full Linux installation, OpenZFS, firewall, and packaging instructions live in [docs/LINUX.md](docs/LINUX.md). Host configuration templates and package scripts live in [packaging/linux/](packaging/linux/):
 
 ```sh
 sudo install -m 0755 target/release/legion /usr/local/bin/legion

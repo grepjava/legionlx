@@ -64,7 +64,7 @@ pub enum Role {
 }
 
 /// A throwaway pool, `llab`, backed by a file in `/var/tmp`.
-pub const POOL: &str = "kldload -n zfs
+pub const POOL: &str = "modprobe zfs 2>/dev/null || true
     zpool destroy -f llab 2>/dev/null || true
     rm -f /var/tmp/llab.img
     truncate -s 2g /var/tmp/llab.img
@@ -150,7 +150,7 @@ impl Lab {
                 .unwrap();
             let script = clean(&format!("{d}/data"), &format!("{d}/run"));
             Command::new("/bin/sh")
-                .args(["-c", &format!("{script}chflags -R 0 {d}; rm -rf {d}")])
+                .args(["-c", &format!("{script}rm -rf {d}")])
                 .status()
                 .unwrap();
         }
@@ -682,60 +682,34 @@ pub fn kill_receiving(ds: &str, what: &str) -> String {
     )
 }
 
-/// A script emptying the daemon's pf anchors, `legion/svc` and
-/// `legion/policy`, so they go: each part on its own, the states of pods
-/// and VIPs killed, then up to 30 s for pf to free what those held.
-pub const PF_TIDY: &str = "# Each part on its own, as the agent does: `-F all` on an anchor
-# fails on FreeBSD 15 partway, leaving its tables and the anchor.
-for a in legion/svc legion/policy; do
-    for w in nat rules Tables; do pfctl -q -a $a -F $w >/dev/null 2>&1; done
-done
-# A rule flushed while a state of its holds on keeps its anchor and
-# tables until the state expires, minutes for a closing TCP one:
-# kill the states of pods and VIPs, then flush again and give pf a
-# moment to free what they held, for up to 30 s.
-pfctl -ss -vv 2>/dev/null |
-    awk '/^[a-z]/ { m = ($0 ~ /10\\.20[01]\\.|fd00:10:20[01]:/) } m && $1 == \"id:\" { print $2 }' |
-    while read -r id; do pfctl -q -k id -k \"$id\" >/dev/null 2>&1; done
-i=0; while pfctl -s Anchors -a legion 2>/dev/null | grep -qE 'legion/(svc|policy)' && [ $i -lt 30 ]; do
-    for a in legion/svc legion/policy; do
-        for w in nat rules Tables; do pfctl -q -a $a -F $w >/dev/null 2>&1; done
-    done
-    sleep 1; i=$((i + 1))
-done
+/// A script removing Legion's Linux nftables table and flushing conntrack.
+pub const PF_TIDY: &str = "nft delete table inet legion 2>/dev/null || true
+conntrack -F 2>/dev/null || true
 ";
 
-/// A script removing what a stopped daemon with these directories left:
-/// its pods (by their records' ids, as pod jails are on /var/empty),
-/// interfaces, load balancing and state.
+/// A script removing what a stopped Linux daemon with these directories left:
+/// its containers, pod network namespaces, veth/bridge/WireGuard interfaces,
+/// nftables table, mounts, and state directories.
 pub fn clean(data: &str, run: &str) -> String {
-    let pf = PF_TIDY;
+    let nft = PF_TIDY;
     format!(
-        "pkill -f 'crun-shim [s]upervise {data}/' 2>/dev/null
-         for r in {data}/jails/*/record.json; do
+        "pkill -f 'crun-shim [s]upervise {data}/' 2>/dev/null || true
+         for r in {data}/containers/*/record.json; do
              [ -f \"$r\" ] || continue
              id=$(basename $(dirname \"$r\"))
-             jls -j $id jid >/dev/null 2>&1 && jail -r $id
-             # rctl keeps the rules of jails that are gone.
-             rctl | cut -d: -f2 | grep \"^$id\\.\" | sort -u |
-                 while read -r j; do rctl -r \"jail:$j\"; done
+             crun --root {data}/containers/crun delete --force \"$id\" 2>/dev/null || true
+             ip netns del \"$id\" 2>/dev/null || true
          done
-         i=0; while jls -d -h path | grep -q '^{data}/' && [ $i -lt 90 ]; do
-             sleep 1; i=$((i + 1))
+         for i in $(ip -o link show | awk -F': ' '{{print $2}}' | cut -d@ -f1); do
+             case $i in lp*|legion0|wg0) ip link del \"$i\" 2>/dev/null || true ;; esac
          done
-         for i in $(ifconfig -l); do
-             case $i in lp*|legion0|wg0) ifconfig $i destroy ;; esac
-         done
-         {pf}
-         # Dying jails may hold mounts for a while: try again until none
-         # are left, for up to 30 s.
-         i=0; while mount -p | awk '{{print $2}}' | grep -qE '^({data}|{run})/' && [ $i -lt 30 ]; do
-             mount -p | awk '{{print $2}}' | grep -E '^({data}|{run})/' | sort -r |
-                 while read -r m; do umount -f \"$m\" 2>/dev/null; done
-             mount -p | awk '{{print $2}}' | grep -qE '^({data}|{run})/' && sleep 1
+         {nft}
+         i=0; while findmnt -rn -o TARGET 2>/dev/null | grep -qE '^({data}|{run})/' && [ $i -lt 30 ]; do
+             findmnt -rn -o TARGET 2>/dev/null | grep -E '^({data}|{run})/' | sort -r |
+                 while read -r m; do umount -lf \"$m\" 2>/dev/null || true; done
+             findmnt -rn -o TARGET 2>/dev/null | grep -qE '^({data}|{run})/' && sleep 1
              i=$((i + 1))
          done
-         chflags -R 0 {data} {run} 2>/dev/null
          rm -rf {data} {run}
 "
     )
@@ -859,33 +833,42 @@ impl Lab {
 }
 
 impl Lab {
-    /// The jail of the container named `name` (`<namespace>_<task>_<container>`),
-    /// from this host's daemon's records.
+    /// The cgroup v2 path of the container named `name`
+    /// (`<namespace>_<task>_<container>`), from this host's daemon records.
     pub fn jail_of(&self, name: &str) -> String {
-        for d in std::fs::read_dir(self.dir.join("data/jails")).unwrap() {
+        for d in std::fs::read_dir(self.dir.join("data/containers")).unwrap() {
             let path = d.unwrap().path().join("record.json");
             let Ok(bytes) = std::fs::read(&path) else {
                 continue;
             };
             let r: Value = serde_json::from_slice(&bytes).unwrap();
             if r["name"] == name {
-                return r["jail"].as_str().unwrap().to_owned();
+                return r["cgroup"].as_str().unwrap().to_owned();
             }
         }
         panic!("no container {name}");
     }
 }
 
-/// rctl's usage of `resource` (`memoryuse`, `cputime`, ...) for a jail.
-pub fn rctl_usage(jail: &str, resource: &str) -> u64 {
-    let out = Command::new("rctl")
-        .args(["-u", &format!("jail:{jail}")])
-        .output()
-        .unwrap();
-    text(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix(&format!("{resource}="))?.trim().parse().ok())
-        .unwrap_or(0)
+/// Cgroups v2 usage of `resource` (`memoryuse` -> bytes, `cputime` -> seconds)
+/// for a container's cgroup path.
+pub fn rctl_usage(cgroup: &str, resource: &str) -> u64 {
+    let dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+    match resource {
+        "memoryuse" => std::fs::read_to_string(dir.join("memory.current"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0),
+        "cputime" => std::fs::read_to_string(dir.join("cpu.stat"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("usage_usec ")?.trim().parse::<u64>().ok())
+            })
+            .map(|us| us / 1_000_000)
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 impl Lab {

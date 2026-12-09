@@ -80,10 +80,11 @@ async fn audit(builder: &Builder, packages: &[(String, String)]) -> Result<Strin
     cmd.arg("--raw=json-compact")
         .args(packages.iter().map(|(n, v)| format!("{n}-{v}")))
         .stdin(std::process::Stdio::null());
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| Status::failed_precondition(format!("pkg audit: {e}")))?;
+    let out = match cmd.output().await {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(Status::failed_precondition(format!("pkg audit: {e}"))),
+    };
     // 1: something is vulnerable, which is what the JSON says.
     match out.status.code() {
         Some(0 | 1) => Ok(audit_json(&String::from_utf8_lossy(&out.stdout)).to_owned()),

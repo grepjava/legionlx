@@ -1,65 +1,148 @@
-# Linux images matrix
+# Legion on Linux
 
-Which Linux application images run on Legion, through FreeBSD's Linux ABI
-(linux(4)), and which don't, with why (PLAN.md phase 8). How Linux images
-run is in DESIGN.md section 6.6; this page is the table.
+Legion (`legionlx`) runs natively on Linux using **crun** (or **runc**),
+**cgroups v2**, **nftables** (`table inet legion`), **WireGuard**, and
+**OpenZFS**.
 
-Each row is a Service on a node started with `legion daemon --linux`,
-doing real work in its task: `linux_application_images` in
-`crates/legion/tests/linux.rs`, run by the qualification on FreeBSD 15.1
-(amd64, in KVM). The test also keeps the failures true: a row that stops
-failing as described fails the test, so this page is changed with it.
+## Host requirements
 
-| Image | What it exercises | Result |
-|---|---|---|
-| `alpine:3.20` | musl, BusyBox | works |
-| `ubuntu:24.04` | glibc, Perl | works |
-| `python:3.12-slim` | glibc, OpenSSL, SQLite, `multiprocessing` (processes, POSIX semaphores) | works |
-| `redis:7-alpine` | an event loop on epoll | works |
-| `busybox:1.37-musl` | a static program (static PIE, no ABI note) | works, as `--linux` sets `kern.elf64.fallback_brand=3` |
-| `nginx:1.27-alpine` | an HTTP server with worker processes | works with `events { accept_mutex on; }` or `worker_processes 1`; see below |
-| `node:22-alpine` | V8, libuv | does not run: its main thread spins from the start, running no script |
-| `postgres:17-alpine` (and 15) | the image's entrypoint, `gosu` | does not run: `signalfd() failed`, as the ABI has no signalfd(2) |
+- **Kernel**: Linux 5.15+ with unified **cgroups v2** (`/sys/fs/cgroup/cgroup.controllers`)
+- **OCI runtime**: `crun` (default) or `runc` (`--oci-runtime runc`)
+- **Networking**: `nftables` (`nft`), `iproute2` (`ip`), `wireguard-tools` (`wg`), `conntrack`
+- **Storage**: OpenZFS (`zfs`, `zpool`) for image layers, container rootfs clones, Volumes, and snapshots
+- **Optional storage exports**: `nfs-kernel-server` / `nfs-utils` (NFS), `open-iscsi` / `iscsi-initiator-utils` (iSCSI client), `targetcli` / `rtslib-fb` (LIO iSCSI target)
 
-## What the failures come from
+### Install prerequisites
 
-- **Static programs** (Go's, BusyBox's musl build, `gosu`) name no
-  interpreter and carry no ABI note, so the kernel can't tell they are
-  Linux's and refuses them ("Exec format
-  error") unless `kern.elf64.fallback_brand` is 3. `--linux` sets it where
-  the host left it unset; a host that chose another value keeps it, the
-  daemon warns, and `legion doctor` reports `linux.static`.
-- **nginx**: the ABI's `epoll_ctl` refuses `EPOLLEXCLUSIVE` with EINVAL.
-  nginx asks for it on its listening sockets when it has more than one
-  worker and `accept_mutex` is off, its defaults on a host with several
-  CPUs: every worker exits (`epoll_ctl(1, 6) failed (22: Invalid
-  argument)`), and the master goes on accepting connections nothing
-  answers. With `accept_mutex on`, or one worker, it serves. It also logs
-  `io_setup() failed (38: Function not implemented)`: the ABI has no Linux
-  AIO, and nginx falls back from it.
-- **Postgres**: Postgres 15 and later wait on `signalfd(2)`, which the ABI
-  lacks. Run the FreeBSD Postgres package instead; Legion's stateful tests
-  do (`crates/legion/tests/stateful/Containerfile`).
-- **Node 22** starts (`node --version` answers) but spins in its main
-  thread before running anything, in user space; why is not known yet.
+**Fedora / RHEL / Rocky / AlmaLinux**:
 
-The ABI has no namespaces, cgroups, seccomp or io_uring either (DESIGN.md
-6.6), so images that run containers or sandboxes of their own don't work.
+```sh
+sudo dnf install -y crun nftables iproute wireguard-tools conntrack-tools
+# Optional storage & exports:
+sudo dnf install -y zfs nfs-utils iscsi-initiator-utils targetcli
+```
 
-Native images are the better choice where there is one: `examples/`
-holds recipes for PostgreSQL, Redis, nginx, Node.js and Python, built
-from FreeBSD's packages on Legion's native base (docs/IMAGES.md). A
-Service running a Linux image says so in `status.linuxImages`, with the
-recipe in its stead; `legion list services` and the console show it.
-The test above checks that for each image that works.
+**Debian / Ubuntu**:
 
-## legion local
+```sh
+sudo apt-get update
+sudo apt-get install -y crun nftables iproute2 wireguard-tools conntrack
+# Optional storage & exports:
+sudo apt-get install -y zfsutils-linux nfs-kernel-server open-iscsi targetcli-fb
+```
 
-`legion local run --linux` uses the same runtime (`legion_jail`) and the
-same Linux ABI, so an image's ABI failures are the same there; its
-networking and lifecycle are its own (no Services, probes or restarts).
-It calls `legion_jail::enable_linux`, as a node started with `--linux`
-does. Only nginx was checked with it: it fails as above, and serves with
-`accept_mutex on` or `worker_processes 1`. It keeps no matrix of its own
-(decided 10 November 2026, when it was the separate tool jailer); its one
-Linux test runs static BusyBox (`crates/legion/tests/local_jail.rs`).
+## Host setup
+
+1. **Load kernel modules and sysctls** from `packaging/linux/`:
+
+   ```sh
+   sudo install -m 0644 packaging/linux/legion-modules.conf /etc/modules-load.d/legion.conf
+   sudo install -m 0644 packaging/linux/99-legion.conf /etc/sysctl.d/99-legion.conf
+   sudo systemd-modules-load
+   sudo sysctl --system
+   ```
+
+   This enables IPv4/IPv6 forwarding (`net.ipv4.ip_forward = 1`,
+   `net.ipv6.conf.all.forwarding = 1`) and bridged netfilter hooks
+   (`net.bridge.bridge-nf-call-iptables = 1`,
+   `net.bridge.bridge-nf-call-ip6tables = 1`) so pod NetworkPolicy rules apply
+   cleanly across `legion0`.
+
+2. **Create an OpenZFS dataset** for Legion images, clones, and volumes:
+
+   ```sh
+   sudo zfs create -o mountpoint=none tank/legion
+   ```
+
+3. **Verify the host with `legion doctor`**:
+
+   ```sh
+   sudo legion doctor --zfs-root tank/legion
+   ```
+
+   Pass `--oci-runtime runc` if using `runc` instead of `crun`.
+
+## Installing and running the systemd service
+
+```sh
+sudo install -m 0755 target/release/legion /usr/local/bin/legion
+sudo install -m 0644 packaging/linux/legion.service /etc/systemd/system/legion.service
+
+# Debian/Ubuntu:
+sudo install -m 0644 packaging/linux/legion.env.example /etc/default/legion
+# Fedora/RHEL:
+# sudo install -m 0644 packaging/linux/legion.env.example /etc/sysconfig/legion
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now legion.service
+```
+
+Edit `/etc/default/legion` (or `/etc/sysconfig/legion`) to set `LEGION_OPTS`,
+including `--zfs-root tank/legion`, `--advertise <node-ip>`, and optional flags
+such as `--console-listen`, `--ingress-listen`, `--vip`, or `--oci-runtime`.
+
+`legion.service` sets `KillMode=process` and `Delegate=yes` so running
+container supervisors (`legion crun-shim`) survive daemon restarts and are
+adopted cleanly when the daemon comes back up.
+
+## Bootstrapping a cluster
+
+On the first manager:
+
+```sh
+sudo legion init
+sudo legion join-token manager
+sudo legion join-token worker
+```
+
+On additional nodes (with `legion.service` running):
+
+```sh
+sudo legion join <manager-ip>:7470 --token <token>
+```
+
+Manager-only nodes that do not run workloads can start with `--no-agent` (no
+OpenZFS dataset required).
+
+## Networking and firewall coexistence
+
+Legion manages its own dedicated nftables table (`table inet legion`) for pod
+outbound NAT, Service VIP / published port DNAT, and per-pod NetworkPolicy
+sets. Existing host tables (firewalld, ufw, custom nftables rules) are left
+untouched.
+
+For `--vip`, the Raft leader adds the floating `/32` (or `/128`) address on
+`--vip-interface` and announces it via gratuitous ARP / unsolicited Neighbor
+Advertisement on failover.
+
+## Storage exports (NFS and iSCSI)
+
+- **NFS**: Managed via OpenZFS `sharenfs` using Linux export options
+  (`rw=<hosts>,no_root_squash,no_subtree_check`).
+- **iSCSI**: Targets are written as Linux LIO `saveconfig.json` (default
+  `/etc/rtslib-fb-target/saveconfig.json`, override with `--iscsi-targets`) and
+  reloaded via `targetctl restore`. Initiators load `iscsi_tcp` and format/mount
+  `ext4` (default), `xfs`, or `btrfs` volumes.
+- **Volume plugins**: Example Linux plugins (`hostpath`, `sshfs`, `rclone`) live
+  in `packaging/volume-plugins/` and are installed under
+  `/usr/share/legion/volume-plugins/` by distro packages.
+
+## Packaging (tarball, RPM, `.deb`)
+
+Build a release tarball (`dist/legion-<version>-linux-<arch>.tar.xz`):
+
+```sh
+packaging/linux/release.sh
+```
+
+Build an RPM package on Fedora/RHEL/Rocky from the release tarball:
+
+```sh
+rpmbuild -bb packaging/linux/legion.spec --define "_sourcedir $(pwd)/dist"
+```
+
+Build a `.deb` package on Debian/Ubuntu:
+
+```sh
+packaging/linux/deb.sh
+```

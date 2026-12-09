@@ -1,51 +1,57 @@
-#!/usr/libexec/flua
--- A Legion volume plugin: a directory of the node, mounted into the
--- Volume's tasks with nullfs. Its data is the node's own, so leave the
--- Volume unshared (`shared: false`): it is then used on one node at a time.
---
---   plugin: { name: hostpath, options: { path: /srv/cache, readOnly: "true" } }
---
--- Run by the agent as `hostpath mount DIR` and `hostpath unmount DIR`,
--- with {"namespace", "volume", "options"} as JSON on standard input.
+#!/usr/bin/env python3
+"""Legion volume plugin: bind-mounts a host directory into a Volume's tasks.
 
-local ucl = require("ucl")
+Its data is local to the node, so leave the Volume unshared (`shared: false`):
+it is then used on one node at a time.
 
-local function fail(msg)
-	io.stderr:write(msg, "\n")
-	os.exit(1)
-end
+  plugin: { name: hostpath, options: { path: /srv/cache, readOnly: "true" } }
 
-local function quote(s)
-	return "'" .. (tostring(s):gsub("'", "'\''")) .. "'"
-end
+Run by the agent as `hostpath mount DIR` and `hostpath unmount DIR`,
+with {"namespace", "volume", "options"} as JSON on standard input.
+"""
 
-local function run(cmd)
-	if not os.execute(cmd) then
-		fail("failed: " .. cmd)
-	end
-end
+import json
+import os
+import subprocess
+import sys
 
-local op, dir = arg[1], arg[2]
-if (op ~= "mount" and op ~= "unmount") or not dir then
-	fail("usage: hostpath mount|unmount DIR")
-end
-local p = ucl.parser()
-local ok, err = p:parse_string(io.read("a"))
-if not ok then
-	fail("reading the request: " .. tostring(err))
-end
-local o = p:get_object().options or {}
 
-if op == "unmount" then
-	run("/sbin/umount " .. quote(dir))
-	os.exit(0)
-end
-local path = o.path
-if type(path) ~= "string" or path:sub(1, 1) ~= "/" then
-	fail("options.path is needed: an absolute directory of the node")
-end
-if not os.execute("test -d " .. quote(path)) then
-	fail(path .. " is not a directory on this node")
-end
-local ro = (o.readOnly == "true") and "-o ro " or ""
-run("/sbin/mount_nullfs " .. ro .. quote(path) .. " " .. quote(dir))
+def fail(msg: str) -> None:
+    sys.stderr.write(f"{msg}\n")
+    sys.exit(1)
+
+
+def run(cmd: list[str]) -> None:
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        fail(f"failed ({res.returncode}): {' '.join(cmd)}")
+
+
+def main() -> None:
+    if len(sys.argv) < 3 or sys.argv[1] not in ("mount", "unmount"):
+        fail("usage: hostpath mount|unmount DIR")
+    op, target = sys.argv[1], sys.argv[2]
+
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError as e:
+        fail(f"reading the request: {e}")
+    opts = req.get("options") or {}
+
+    if op == "unmount":
+        run(["umount", target])
+        return
+
+    path = opts.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        fail("options.path is needed: an absolute directory of the node")
+    if not os.path.isdir(path):
+        fail(f"{path} is not a directory on this node")
+
+    run(["mount", "--bind", path, target])
+    if str(opts.get("readOnly", "")).lower() == "true":
+        run(["mount", "-o", "remount,bind,ro", target])
+
+
+if __name__ == "__main__":
+    main()

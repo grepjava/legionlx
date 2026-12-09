@@ -145,12 +145,8 @@ impl Local {
 }
 
 impl Drop for Local {
-    /// Its store holds base layers with `schg` files.
     fn drop(&mut self) {
-        let d = self.state.display();
-        let _ = Command::new("/bin/sh")
-            .args(["-c", &format!("chflags -R 0 {d} 2>/dev/null; rm -rf {d}")])
-            .status();
+        let _ = std::fs::remove_dir_all(&self.state);
     }
 }
 
