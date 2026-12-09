@@ -47,11 +47,11 @@ fn interface_and_address(addr: &str) -> (String, String) {
         .unwrap();
     let needle = format!("inet {addr}/");
     for line in text(&out.stdout).lines() {
-        if line.contains(&needle) {
-            if let Some(iface) = line.split_whitespace().nth(1) {
-                let (net, _) = addr.rsplit_once('.').unwrap();
-                return (iface.to_owned(), format!("{net}.250"));
-            }
+        if line.contains(&needle)
+            && let Some(iface) = line.split_whitespace().nth(1)
+        {
+            let (net, _) = addr.rsplit_once('.').unwrap();
+            return (iface.to_owned(), format!("{net}.250"));
         }
     }
     panic!("no interface of this host has {addr}");

@@ -5,8 +5,6 @@ on:
     branches: [main]
   pull_request:
 
-# The emulated aarch64 job takes about an hour; a newer push to the same
-# branch or pull request replaces the run in progress.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -25,9 +23,47 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: sh packaging/freebsd/update-crates.sh --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  linux-live:
+    name: live crun, nftables, VIP failover & packaging (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y crun nftables iproute2 conntrack xz-utils iputils-arping
+      - name: Build binaries and live test harnesses
+        run: |
+          cargo build \
+            --bin legion \
+            --bin legion-replication-postgres \
+            --bin legion-replication-mysql \
+            --bin legion-replication-mariadb \
+            --bin legion-replication-redis
+          cargo test -p legion-sys --test live --no-run
+          cargo test -p legion-net --test live --no-run
+          cargo test -p legion-crun --test lifecycle --no-run
+          cargo test -p legion --test local_crun --no-run
+          cargo test -p legion --test vip --no-run
+      - name: Run live Linux kernel & runtime tests
+        run: |
+          sudo -E env "PATH=$PATH" cargo test -p legion-sys --test live network_and_nft -- --ignored --nocapture
+          sudo -E env "PATH=$PATH" cargo test -p legion-net --test live -- --ignored --nocapture
+          sudo -E env "PATH=$PATH" cargo test -p legion-crun --test lifecycle real_crun_pod_member_lifecycle_exec_logs_and_stop -- --ignored --nocapture
+          sudo -E env "PATH=$PATH" cargo test -p legion --test local_crun -- --ignored --nocapture
+          sudo -E env "PATH=$PATH" LEGION_VIP_LAB=/tmp/legion-vip-ci cargo test -p legion --test vip -- --ignored --nocapture
+      - name: Smoke-test Linux tarball and .deb packaging
+        run: |
+          mkdir -p /tmp/legion-dist
+          packaging/linux/release.sh --bin target/debug/legion --out /tmp/legion-dist
+          tar -tJf /tmp/legion-dist/legion-*-linux-*.tar.xz
+          packaging/linux/deb.sh --bin target/debug/legion --out /tmp/legion-dist
+          dpkg-deb --contents /tmp/legion-dist/legion_*.deb
 
   console:
     name: console (type check, messages, unit tests)
@@ -45,26 +81,3 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
-
-  freebsd:
-    name: test (FreeBSD 15.1 ${{ matrix.arch }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: vmactions/freebsd-vm@v1.5.9
-        with:
-          release: "15.1"
-          arch: ${{ matrix.arch }}
-          mem: 8192
-          copyback: false
-          prepare: |
-            pkg install -y rust
-          run: |
-            freebsd-version
-            rustc --version
-            cargo test --workspace

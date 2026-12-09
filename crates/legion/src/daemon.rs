@@ -969,13 +969,12 @@ fn write_persisted_node_name(data_dir: &Path, name: &str) -> anyhow::Result<()> 
     let tmp = data_dir.join(format!("{NODE_NAME_FILE}.tmp"));
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
+        let mut f =
+            std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         writeln!(f, "{name}")?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, &path)
-        .with_context(|| format!("writing {}", path.display()))
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Updates `legion.node.id` in every `<data_dir>/containers/*/record.json` from

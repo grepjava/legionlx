@@ -3,14 +3,14 @@
 //! and reading/writing Linux kernel interfaces (`cgroupfs`, `/proc/self/mounts`,
 //! `/proc/net/dev`, `/proc/spl/kstat/zfs`).
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use crate::{
     CgroupLimits, CgroupUsage, Conn, Dataset, DatasetSpace, Destination, Error, IfConfig, IpNet,
     Ipv6Net, IscsiSession, KldState, PoolIo, Result, Sys, WgPeer,
 };
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 /// Runs one program to completion.
 pub trait Runner: Send + Sync {
@@ -429,7 +429,16 @@ impl<R: Runner> Sys for Shell<R> {
         // receives packets bounced back out the same veth port.
         let _ = self.output(
             "ip",
-            &args(["link", "set", "dev", member, "type", "bridge_slave", "hairpin", "on"]),
+            &args([
+                "link",
+                "set",
+                "dev",
+                member,
+                "type",
+                "bridge_slave",
+                "hairpin",
+                "on",
+            ]),
             None,
         );
         Ok(())
@@ -1419,10 +1428,10 @@ fn parse_iscsiadm(out: &str) -> Vec<IscsiSession> {
         } else if let Some(idx) = line.find("Lun:") {
             let lun_str = line[idx + 4..].split_whitespace().next().unwrap_or("");
             current_lun = lun_str.parse().ok();
-        } else if let Some(rest) = line.strip_prefix("Attached scsi disk ") {
-            if let (Some(lun), Some(dev)) = (current_lun.take(), rest.split_whitespace().next()) {
-                s.luns.insert(lun, dev.to_owned());
-            }
+        } else if let Some(rest) = line.strip_prefix("Attached scsi disk ")
+            && let (Some(lun), Some(dev)) = (current_lun.take(), rest.split_whitespace().next())
+        {
+            s.luns.insert(lun, dev.to_owned());
         }
     }
     if let Some(s) = current {
@@ -1638,7 +1647,10 @@ mod tests {
             ("ip link set dev legion0 mtu 1420 up", ok("")),
             ("ip link add veth0a type veth peer name veth0b", ok("")),
             ("ip link set dev veth0a master legion0", ok("")),
-            ("ip link set dev veth0a type bridge_slave hairpin on", ok("")),
+            (
+                "ip link set dev veth0a type bridge_slave hairpin on",
+                ok(""),
+            ),
             ("ip link set dev veth0b netns legion-pod1", ok("")),
             (
                 "ip -n legion-pod1 addr replace 10.200.3.17/24 dev veth0b",
@@ -1986,7 +1998,10 @@ Target: iqn.2026-10.lan.legion:spike (non-flash)
             ),
             ("blkid -p -o value -s TYPE /dev/sdb", ok("ext4\n")),
             ("fsck -p /dev/sdb", err_code(1, "recovered journal\n")),
-            ("fsck -p /dev/sdd", err_code(4, "UNEXPECTED INCONSISTENCY\n")),
+            (
+                "fsck -p /dev/sdd",
+                err_code(4, "UNEXPECTED INCONSISTENCY\n"),
+            ),
             ("blkid -p -o value -s TYPE /dev/sdc", err_code(2, "")),
         ]);
         let s = sh.iscsi_sessions().unwrap();
@@ -2164,9 +2179,18 @@ ipv4     2 icmp     1 29 src=10.200.0.3 dst=8.8.8.8 type=8 code=0 id=1 src=8.8.8
 ";
         let sh = Script::shell(vec![
             ("conntrack -L -o extended", ok(sample)),
-            ("conntrack -D -s 10.200.0.5", ok("1 flow entries have been deleted.\n")),
-            ("conntrack -D -d 10.200.0.5", err("conntrack v1.4.8: 0 flow entries have been deleted.\n")),
-            ("conntrack -D -r 10.200.0.5", ok("1 flow entries have been deleted.\n")),
+            (
+                "conntrack -D -s 10.200.0.5",
+                ok("1 flow entries have been deleted.\n"),
+            ),
+            (
+                "conntrack -D -d 10.200.0.5",
+                err("conntrack v1.4.8: 0 flow entries have been deleted.\n"),
+            ),
+            (
+                "conntrack -D -r 10.200.0.5",
+                ok("1 flow entries have been deleted.\n"),
+            ),
         ]);
         let conns = sh.conntrack_list().unwrap();
         assert_eq!(conns.len(), 2);
@@ -2174,12 +2198,19 @@ ipv4     2 icmp     1 29 src=10.200.0.3 dst=8.8.8.8 type=8 code=0 id=1 src=8.8.8
         assert_eq!(conns[0].client, "10.200.0.3:30236".parse().unwrap());
         assert_eq!(conns[0].server, "10.200.0.5:3000".parse().unwrap());
         assert_eq!(conns[0].addressed, Some("10.201.0.3:3000".parse().unwrap()));
-        assert_eq!(conns[0].translated, Some("10.200.0.1:56952".parse().unwrap()));
+        assert_eq!(
+            conns[0].translated,
+            Some("10.200.0.1:56952".parse().unwrap())
+        );
         assert_eq!(conns[0].state, "ESTABLISHED");
         assert_eq!(conns[1].proto, "udp");
-        assert_eq!(conns[1].addressed, Some("[fd00:10:201::3]:53".parse().unwrap()));
+        assert_eq!(
+            conns[1].addressed,
+            Some("[fd00:10:201::3]:53".parse().unwrap())
+        );
         assert_eq!(conns[1].translated, None);
-        sh.conntrack_delete_ip(Ipv4Addr::new(10, 200, 0, 5).into()).unwrap();
+        sh.conntrack_delete_ip(Ipv4Addr::new(10, 200, 0, 5).into())
+            .unwrap();
     }
 
     #[test]
@@ -2189,11 +2220,19 @@ ipv4     2 icmp     1 29 src=10.200.0.3 dst=8.8.8.8 type=8 code=0 id=1 src=8.8.8
             ("arping -U -c 1 -I eth0 192.0.2.100", ok("")),
             (
                 "ip -o -4 addr show dev eth0",
-                ok("2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n2: eth0    inet 192.0.2.100/32 scope global eth0\n"),
+                ok(
+                    "2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n2: eth0    inet 192.0.2.100/32 scope global eth0\n",
+                ),
             ),
             ("ip addr del 192.0.2.100/32 dev eth0", ok("")),
-            ("ip addr del 192.0.2.100/32 dev eth0", err("RTNETLINK answers: Cannot assign requested address\n")),
-            ("ip -o -4 addr show dev eth0", ok("2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n")),
+            (
+                "ip addr del 192.0.2.100/32 dev eth0",
+                err("RTNETLINK answers: Cannot assign requested address\n"),
+            ),
+            (
+                "ip -o -4 addr show dev eth0",
+                ok("2: eth0    inet 192.0.2.10/24 brd 192.0.2.255 scope global eth0\n"),
+            ),
             ("ip -n pod1 link set dev vp1 name eth0", ok("")),
         ]);
         let vip = Ipv4Addr::new(192, 0, 2, 100);

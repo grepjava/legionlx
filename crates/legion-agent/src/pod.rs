@@ -187,12 +187,9 @@ pub fn cgroup_path(infra_id: &str, container_id: &str) -> String {
 pub fn resource_limits(c: &Container) -> ResourceLimits {
     let l = &c.resources.limits;
     let period = legion_sys::cgroup::DEFAULT_CPU_PERIOD_US;
-    let cpu_quota_us = l.cpu.map(|cpu| {
-        u64::from(cpu.millis())
-            .saturating_mul(period)
-            .div_ceil(1000)
-            .max(1)
-    });
+    let cpu_quota_us = l
+        .cpu
+        .map(|cpu| cpu.millis().saturating_mul(period).div_ceil(1000).max(1));
     ResourceLimits {
         memory_bytes: l.memory.map(|m| m.0),
         cpu_quota_us,

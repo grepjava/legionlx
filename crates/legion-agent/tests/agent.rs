@@ -897,11 +897,7 @@ async fn without_cgroups_v2_pods_with_limits_are_refused() {
         .task("free-1", r#"containers: [{ name: app, image: "app:1" }]"#)
         .await;
     let status = h.wait_state(&capped, TaskState::Rejected).await;
-    assert!(
-        status.message.contains("cgroups v2"),
-        "{}",
-        status.message
-    );
+    assert!(status.message.contains("cgroups v2"), "{}", status.message);
     h.wait_state(&free, TaskState::Running).await;
     assert_eq!(h.running(), ["shop_free-1", "shop_free-1_app"]);
 }
@@ -1542,7 +1538,8 @@ async fn a_pod_waits_until_pf_sees_bridged_traffic() {
 async fn the_agent_stops_promptly_while_a_pod_waits_for_its_guard() {
     let mut h = Harness::new().await;
     h.rt.add_image("app:1");
-    h.sys.fail_nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE);
+    h.sys
+        .fail_nft_table(legion_net::policy::FAMILY, legion_net::policy::TABLE);
     let key = h
         .task("app-1", r#"containers: [{ name: app, image: "app:1" }]"#)
         .await;
@@ -3212,7 +3209,10 @@ restartPolicy: { condition: any, delay: 0s }
         ..Default::default()
     };
     assert_eq!(h.rt.limits_at_start("shop_app-1_setup"), Some(setup_limits));
-    assert_eq!(h.rt.limits_at_start("shop_app-1_app"), Some(app_limits.clone()));
+    assert_eq!(
+        h.rt.limits_at_start("shop_app-1_app"),
+        Some(app_limits.clone())
+    );
 
     // On restart, limits are still applied from ContainerSpec.limits.
     h.rt.exit("shop_app-1_app", 1);

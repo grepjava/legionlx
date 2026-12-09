@@ -1540,13 +1540,8 @@ impl Dispatcher for DispatcherService {
         if let Some(issued) = issued {
             crate::removed::check(self.store(), &name, issued)?;
         }
-        let r = crate::renames::complete(
-            &self.api,
-            &name,
-            Role::Worker,
-            req.into_inner().csr_pem,
-        )
-        .await?;
+        let r = crate::renames::complete(&self.api, &name, Role::Worker, req.into_inner().csr_pem)
+            .await?;
         Ok(Response::new(legion_proto::v1::RenameWorkerResponse {
             new_name: r.new_name,
             cert_pem: r.cert_pem,

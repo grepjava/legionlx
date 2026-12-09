@@ -26,11 +26,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(
-    name = "legion",
-    version,
-    about = "Container orchestration for Linux"
-)]
+#[command(name = "legion", version, about = "Container orchestration for Linux")]
 struct Args {
     /// Named cluster context from `~/.config/legion/contexts.yaml`.
     #[arg(

@@ -15,6 +15,9 @@ use crate::pod::{
 use crate::runtime::Runtime;
 
 /// Reads an agent's metrics; cheap to clone.
+pub(crate) type PrevCpuSamples =
+    Arc<Mutex<BTreeMap<String, (tokio::time::Instant, u64, u64, u64)>>>;
+
 pub struct AgentMetrics<R> {
     pub(crate) runtime: Arc<R>,
     pub(crate) sys: Arc<dyn Sys>,
@@ -23,7 +26,7 @@ pub struct AgentMetrics<R> {
     /// The builder's, where a builder keeps build images and cache.
     pub(crate) build_root: Option<String>,
     /// Previous `(timestamp, cpu_usage_usec, io_read_bytes, io_write_bytes)` sample per cgroup.
-    pub(crate) prev_cpu: Arc<Mutex<BTreeMap<String, (tokio::time::Instant, u64, u64, u64)>>>,
+    pub(crate) prev_cpu: PrevCpuSamples,
 }
 
 impl<R> Clone for AgentMetrics<R> {

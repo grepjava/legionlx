@@ -143,7 +143,9 @@ impl RunningManager {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
         }
-        self.task.await.expect("manager shut down cleanly without StillOpen");
+        self.task
+            .await
+            .expect("manager shut down cleanly without StillOpen");
     }
 }
 
@@ -187,7 +189,8 @@ async fn rename_worker_follower_and_leader_in_place() {
     let mut c1 = ClusterClient::new(connect(&m1.addr, &admin_tls).await);
     c1.init(InitRequest {}).await.unwrap();
     until("m1 leads", Duration::from_secs(10), || {
-        m1.store().raft.metrics().borrow().current_leader == Some(m1.store().raft.metrics().borrow().id)
+        m1.store().raft.metrics().borrow().current_leader
+            == Some(m1.store().raft.metrics().borrow().id)
     })
     .await;
 
@@ -515,7 +518,10 @@ async fn rename_worker_follower_and_leader_in_place() {
 
     // Verify leadership moved to i7bsd and every store object was cleanly rewritten.
     let m2_id = m2.store().raft.metrics().borrow().id;
-    assert_eq!(m2.store().raft.metrics().borrow().current_leader, Some(m2_id));
+    assert_eq!(
+        m2.store().raft.metrics().borrow().current_leader,
+        Some(m2_id)
+    );
 
     let node_ryzen = m2
         .store()
@@ -634,7 +640,8 @@ async fn sole_leader_renames_itself_cleanly() {
     let mut c1 = ClusterClient::new(connect(&m1.addr, &admin_tls).await);
     c1.init(InitRequest {}).await.unwrap();
     until("solo leads", Duration::from_secs(10), || {
-        m1.store().raft.metrics().borrow().current_leader == Some(m1.store().raft.metrics().borrow().id)
+        m1.store().raft.metrics().borrow().current_leader
+            == Some(m1.store().raft.metrics().borrow().id)
     })
     .await;
 

@@ -293,5 +293,4 @@ mod tests {
         let unknown: Result<Security, _> = serde_yaml_ng::from_str("allow: [mount]");
         assert!(unknown.is_err());
     }
-
 }

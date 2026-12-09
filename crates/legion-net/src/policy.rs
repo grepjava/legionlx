@@ -655,8 +655,14 @@ mod tests {
         tables.insert("n0000000000000001".into(), vec![ip("10.200.1.2")]);
         tables.insert("n0000000000000002".into(), vec![ip("10.200.2.9")]);
 
-        pol.apply(&sys, &[g.clone()], &tables, ip("10.200.1.1"), services())
-            .unwrap();
+        pol.apply(
+            &sys,
+            std::slice::from_ref(&g),
+            &tables,
+            ip("10.200.1.1"),
+            services(),
+        )
+        .unwrap();
         assert_eq!(sys.nft_scripts().len(), 1);
         assert_eq!(
             sys.nft_set(FAMILY, TABLE, "n0000000000000001_v4").unwrap(),

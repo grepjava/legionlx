@@ -483,7 +483,12 @@ async fn real_crun_pod_member_lifecycle_exec_logs_and_stop() {
         )
         .await
         .unwrap();
-    assert_eq!(out.exit_code, 0, "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.exit_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let exec_out = String::from_utf8_lossy(&out.stdout);
     assert!(exec_out.contains("env=yes"), "exec_out={exec_out:?}");
     assert!(exec_out.contains("ping-from-host"), "exec_out={exec_out:?}");

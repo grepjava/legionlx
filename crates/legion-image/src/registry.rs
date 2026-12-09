@@ -1323,31 +1323,15 @@ const LINUX_CATALOG: &[CatalogEntry] = &[
         "Debian Linux slim base image for general-purpose workloads",
         "bookworm-slim",
     ),
-    official_linux(
-        "ubuntu",
-        "Ubuntu LTS Linux base image",
-        "24.04",
-    ),
+    official_linux("ubuntu", "Ubuntu LTS Linux base image", "24.04"),
     official_linux(
         "alpine",
         "Alpine Linux: minimal musl-based Linux container image",
         "3.21",
     ),
-    official_linux(
-        "nginx",
-        "nginx HTTP server and reverse proxy",
-        "alpine",
-    ),
-    official_linux(
-        "caddy",
-        "Caddy web server with automatic HTTPS",
-        "2-alpine",
-    ),
-    official_linux(
-        "postgres",
-        "PostgreSQL relational database server",
-        "17",
-    ),
+    official_linux("nginx", "nginx HTTP server and reverse proxy", "alpine"),
+    official_linux("caddy", "Caddy web server with automatic HTTPS", "2-alpine"),
+    official_linux("postgres", "PostgreSQL relational database server", "17"),
     official_linux(
         "mariadb",
         "MariaDB (MySQL-compatible) database server",
@@ -1358,31 +1342,15 @@ const LINUX_CATALOG: &[CatalogEntry] = &[
         "Valkey in-memory data store (Redis-compatible)",
         "8-alpine",
     ),
-    official_linux(
-        "redis",
-        "Redis in-memory data store",
-        "7-alpine",
-    ),
-    official_linux(
-        "node",
-        "Node.js JavaScript runtime",
-        "22-slim",
-    ),
-    official_linux(
-        "python",
-        "Python language runtime",
-        "3.12-slim",
-    ),
+    official_linux("redis", "Redis in-memory data store", "7-alpine"),
+    official_linux("node", "Node.js JavaScript runtime", "22-slim"),
+    official_linux("python", "Python language runtime", "3.12-slim"),
     official_linux(
         "rust",
         "Rust toolchain for building Linux binaries",
         "1-slim",
     ),
-    official_linux(
-        "golang",
-        "Go toolchain for building Linux binaries",
-        "1",
-    ),
+    official_linux("golang", "Go toolchain for building Linux binaries", "1"),
 ];
 
 /// The largest manifest or index taken, as most registries limit them.

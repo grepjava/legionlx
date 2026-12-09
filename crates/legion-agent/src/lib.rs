@@ -1097,12 +1097,13 @@ async fn load_balancing(
                 ready: e.ready.clone(),
                 alive: e.alive.clone(),
                 address: e.load_balancer.as_ref().map(|l| l.address),
-                lb_role: e.load_balancer.as_ref().and_then(|l| {
-                    match *l.skews.get(&node)? {
+                lb_role: e
+                    .load_balancer
+                    .as_ref()
+                    .and_then(|l| match *l.skews.get(&node)? {
                         0 => Some(lb::LbRole::Primary),
                         _ => Some(lb::LbRole::Backup),
-                    }
-                }),
+                    }),
             })
             .collect();
         let lb_interface = lb_interface.clone();

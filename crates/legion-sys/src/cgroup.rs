@@ -170,9 +170,15 @@ pub fn parse_io_stat(text: &str) -> (u64, u64) {
     let mut write = 0u64;
     for line in text.lines() {
         for tok in line.split_whitespace().skip(1) {
-            if let Some(v) = tok.strip_prefix("rbytes=").and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(v) = tok
+                .strip_prefix("rbytes=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 read = read.saturating_add(v);
-            } else if let Some(v) = tok.strip_prefix("wbytes=").and_then(|s| s.parse::<u64>().ok()) {
+            } else if let Some(v) = tok
+                .strip_prefix("wbytes=")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
                 write = write.saturating_add(v);
             }
         }

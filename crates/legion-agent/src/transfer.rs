@@ -345,8 +345,7 @@ fn give_with_size(
     if size_tx.is_some() {
         emit_size(size_tx, sys.zfs_send_size(&target, since).ok().flatten());
     }
-    sys.zfs_send(&target, since, out)
-        .map_err(|e| e.to_string())
+    sys.zfs_send(&target, since, out).map_err(|e| e.to_string())
 }
 
 /// Takes into dataset `ds` what `give` wrote; after the last part, mounts
@@ -592,7 +591,10 @@ pub(crate) async fn seed_send(
                 let _ = sys.zfs_destroy(&snap, false);
                 sys.zfs_snapshot(&snap).map_err(|e| e.to_string())?;
             }
-            emit_size(Some(&size_tx), sys.zfs_send_size(&snap, None).ok().flatten());
+            emit_size(
+                Some(&size_tx),
+                sys.zfs_send_size(&snap, None).ok().flatten(),
+            );
             sys.zfs_send(&snap, None, &mut out)
                 .map_err(|e| e.to_string())?;
         } else {
@@ -727,8 +729,7 @@ fn replica_give_with_size(
     if size_tx.is_some() {
         emit_size(size_tx, sys.zfs_send_size(&target, since).ok().flatten());
     }
-    sys.zfs_send(&target, since, out)
-        .map_err(|e| e.to_string())
+    sys.zfs_send(&target, since, out).map_err(|e| e.to_string())
 }
 
 /// Goes on with a copy of `ds@snapshot` cut short, from the receiving

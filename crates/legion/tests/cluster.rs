@@ -781,7 +781,10 @@ fn logged_echoes(lab: &Lab, task: &str, prefix: &str) -> (Vec<u64>, bool) {
 /// failure leaves to compare.
 fn conn_states(lab: &Lab, when: &str) {
     let here = Command::new("/bin/sh")
-        .args(["-c", "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true"])
+        .args([
+            "-c",
+            "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true",
+        ])
         .output()
         .unwrap();
     let mine: Vec<String> = text(&here.stdout).lines().map(str::to_owned).collect();
@@ -791,7 +794,10 @@ fn conn_states(lab: &Lab, when: &str) {
         mine.join("\n")
     );
     for (i, vm) in lab.vms.iter().enumerate() {
-        let out = lab.ssh(vm, "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true");
+        let out = lab.ssh(
+            vm,
+            "conntrack -L -p tcp 2>/dev/null | grep 'port=7000' || true",
+        );
         let s = text(&out.stdout);
         eprintln!(
             "conntrack states on n{} {when}: {}\n{}",

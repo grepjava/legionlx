@@ -465,12 +465,7 @@ impl Pki {
 
     /// Replaces a renamed manager's certificate and private key (respecting
     /// autolock sealing) and refreshes `ca.crt` if provided.
-    pub fn write_renamed(
-        &self,
-        cert_pem: &str,
-        key_pem: &str,
-        ca_pem: &str,
-    ) -> anyhow::Result<()> {
+    pub fn write_renamed(&self, cert_pem: &str, key_pem: &str, ca_pem: &str) -> anyhow::Result<()> {
         private_dir(&self.dir)?;
         if !ca_pem.is_empty() {
             write_public(&self.path("ca.crt"), ca_pem)?;

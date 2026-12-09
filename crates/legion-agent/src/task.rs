@@ -1650,7 +1650,6 @@ pub(crate) async fn teardown<R: Runtime, C: Control>(
             }
             _ => {}
         }
-
     }
     if !left.is_empty() {
         return Err(format!("removing containers: {}", left.join("; ")));

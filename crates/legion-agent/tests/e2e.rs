@@ -16,7 +16,6 @@ use legion_sys::{FakeSys, Sys};
 use tokio::sync::oneshot;
 use tonic::transport::Channel;
 
-
 struct Cluster {
     api: ObjectsClient<Channel>,
     channel: Channel,
@@ -318,7 +317,9 @@ async fn apply_to_running_pods() {
         "{rules}"
     );
     assert!(
-        rules.contains("oifname \"re0\" ip saddr 10.200.0.0/24 ip daddr != 10.200.0.0/16 masquerade"),
+        rules.contains(
+            "oifname \"re0\" ip saddr 10.200.0.0/24 ip daddr != 10.200.0.0/16 masquerade"
+        ),
         "{rules}"
     );
     assert_eq!(c.sys.sysctl("net.ipv4.ip_forward").as_deref(), Some("1"));

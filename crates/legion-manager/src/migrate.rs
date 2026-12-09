@@ -600,7 +600,19 @@ async fn full_copy(
     }
     if !token.is_empty() {
         tracing::info!(volume, from, to, "going on with the full copy cut short");
-        match transfer(hub, namespace, volume, from, to, false, &token, sent, Some(total)).await {
+        match transfer(
+            hub,
+            namespace,
+            volume,
+            from,
+            to,
+            false,
+            &token,
+            sent,
+            Some(total),
+        )
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(e) if e.contains(legion_api::volume::NOT_RESUMABLE) => {
                 tracing::info!(volume, from, to, "starting the full copy again: {e}");
@@ -610,9 +622,19 @@ async fn full_copy(
             Err(e) => return Err(Copied::failed(e, true, sent)),
         }
     }
-    transfer(hub, namespace, volume, from, to, false, "", sent, Some(total))
-        .await
-        .map_err(|e| Copied::failed(e, false, sent))
+    transfer(
+        hub,
+        namespace,
+        volume,
+        from,
+        to,
+        false,
+        "",
+        sent,
+        Some(total),
+    )
+    .await
+    .map_err(|e| Copied::failed(e, false, sent))
 }
 
 /// A full copy that failed: why, and whether it went on with one cut

@@ -66,9 +66,8 @@ pub struct ApiService {
     /// What it speaks and works with among managers: the floor counts.
     pub(crate) speaking: crate::upgrade::Speaking,
     /// When the leader last heard a heartbeat from each node (shared with `DispatcherService`).
-    pub(crate) seen: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
-    >,
+    pub(crate) seen:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
     /// The CA each node's certificate was of at its last heartbeat here.
     pub(crate) ca_seen: crate::ca::Seen,
     /// The CARP state of each load balancer address, as each node's
@@ -2202,9 +2201,8 @@ impl Cluster for ApiService {
         if let Some(issued) = crate::tls::caller_issued(&req, self.peer_tls.is_some())? {
             crate::removed::check(&self.store, &id.name, issued)?;
         }
-        let r =
-            crate::renames::complete(self, &id.name, Role::Manager, req.into_inner().csr_pem)
-                .await?;
+        let r = crate::renames::complete(self, &id.name, Role::Manager, req.into_inner().csr_pem)
+            .await?;
         Ok(Response::new(pb::CompleteRenameResponse {
             new_name: r.new_name,
             cert_pem: r.cert_pem,

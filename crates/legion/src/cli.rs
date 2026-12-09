@@ -437,7 +437,6 @@ pub async fn run(server: &str, identity: &Path, command: Command) -> anyhow::Res
                 "cluster initialized; this manager is node {}",
                 status.node_id
             );
-
         }
         Command::Status => {
             let status = retrying(|| {

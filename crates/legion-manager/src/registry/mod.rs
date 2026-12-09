@@ -375,8 +375,8 @@ pub(crate) async fn rename_endpoint(
         let Some(obj) = existing else {
             return Ok(());
         };
-        let spec: DataSpec = serde_json::from_value(obj.spec)
-            .map_err(|e| tonic::Status::internal(e.to_string()))?;
+        let spec: DataSpec =
+            serde_json::from_value(obj.spec).map_err(|e| tonic::Status::internal(e.to_string()))?;
         let mut map: BTreeMap<String, RegistryEndpoint> =
             serde_json::from_str(spec.text.as_deref().unwrap_or("{}"))
                 .map_err(|e| tonic::Status::internal(format!("{ENDPOINTS_NAME}: {e}")))?;

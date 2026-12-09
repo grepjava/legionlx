@@ -29,9 +29,7 @@ use futures::stream::BoxStream;
 use legion_sys::FakeSys;
 use tokio::sync::broadcast;
 
-use crate::pod::{
-    ANNOTATION_PARENT, ANNOTATION_VNET, LABEL_ROLE, cgroup_path,
-};
+use crate::pod::{ANNOTATION_PARENT, ANNOTATION_VNET, LABEL_ROLE, cgroup_path};
 use crate::runtime::{Login, Runtime};
 
 pub struct FakeRuntime {
@@ -502,8 +500,7 @@ impl FakeRuntime {
         c.running = false;
         c.exit_code = code;
         if let Some(cg) = &c.cgroup
-            && legion_sys::Sys::cgroup_usage(self.sys.as_ref(), cg)
-                .is_ok_and(|u| u.oom_kill > 0)
+            && legion_sys::Sys::cgroup_usage(self.sys.as_ref(), cg).is_ok_and(|u| u.oom_kill > 0)
         {
             c.oom_killed = true;
         }

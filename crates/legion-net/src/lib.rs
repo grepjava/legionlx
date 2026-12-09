@@ -605,7 +605,13 @@ mod tests {
         sys.netns_create("j2").unwrap();
         net.attach(&sys, "00000000000000bb", "j2", ip("10.88.0.2"))
             .unwrap();
-        assert_eq!(sys.interface_in(Some("j2"), POD_INTERFACE).unwrap().config.addr6, None);
+        assert_eq!(
+            sys.interface_in(Some("j2"), POD_INTERFACE)
+                .unwrap()
+                .config
+                .addr6,
+            None
+        );
         assert!(!sys.routes(Some("j2")).contains_key(&Destination::Default6));
 
         // Legion's own, unchanged.

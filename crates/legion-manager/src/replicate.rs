@@ -556,8 +556,10 @@ pub(crate) async fn lead(store: &Store, hub: &Arc<Hub>, activity: &Arc<crate::ac
                         let own = std::sync::atomic::AtomicU64::new(0);
                         let counter = reported.as_ref().map_or(&own, |r| r.counter());
                         let total = reported.as_ref().map(|r| r.total());
-                        let outcome =
-                            copy(&hub, &k, &from, &to, &base, &snapshot, resume, counter, total).await;
+                        let outcome = copy(
+                            &hub, &k, &from, &to, &base, &snapshot, resume, counter, total,
+                        )
+                        .await;
                         if let Some(r) = reported {
                             r.finish(match &outcome.result {
                                 Ok(_) => Ok(format!("on {to}")),

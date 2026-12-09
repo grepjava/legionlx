@@ -171,7 +171,7 @@ fn resolve_pg_program(program: &str) -> PathBuf {
                 cand.is_file().then_some((ver, cand))
             })
             .collect();
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        versions.sort_by_key(|(ver, _)| std::cmp::Reverse(*ver));
         if let Some((_, cand)) = versions.into_iter().next() {
             return cand;
         }
@@ -1606,7 +1606,12 @@ impl<H: Host> Pg<'_, H> {
         let ctrl = self.controldata().ok();
         let cur = ctrl.as_ref().and_then(|c| {
             let from_ps = self
-                .run("ps", &["-ax".into(), "-o".into(), "args=".into()], &[], None)
+                .run(
+                    "ps",
+                    &["-ax".into(), "-o".into(), "args=".into()],
+                    &[],
+                    None,
+                )
                 .ok()
                 .filter(|out| out.ok)
                 .and_then(|out| parse_recovering_wal(&out.stdout, c.wal_segment_size));

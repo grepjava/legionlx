@@ -653,7 +653,8 @@ mod tests {
         let mut lb = LoadBalancer::default();
 
         let s1 = web(&["10.200.3.2", "10.200.3.3"], &["10.200.3.2", "10.200.3.3"]);
-        lb.apply(&sys, &[s1.clone()], subnet, exits).unwrap();
+        lb.apply(&sys, std::slice::from_ref(&s1), subnet, exits)
+            .unwrap();
         assert_eq!(sys.nft_scripts().len(), 1);
         // Unchanged: no nft reload.
         lb.apply(&sys, &[s1], subnet, exits).unwrap();

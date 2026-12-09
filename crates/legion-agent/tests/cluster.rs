@@ -648,7 +648,8 @@ async fn tasks_survive_losing_a_node() {
             .nft_table(legion_net::lb::FAMILY, legion_net::lb::TABLE)
             .unwrap();
         assert!(
-            rules.contains("iifname \"re0\" meta nfproto ipv4 fib daddr type local tcp dport 30080"),
+            rules
+                .contains("iifname \"re0\" meta nfproto ipv4 fib daddr type local tcp dport 30080"),
             "{rules}"
         );
         // Its pod takes traffic from its namespace's tasks, all three.
@@ -878,8 +879,14 @@ async fn a_pod_runs_nothing_before_it_is_guarded() {
     let rules = c.nodes[0].rt.policy_at_start(&name).unwrap();
     let lp = legion_net::host_interface(&t.metadata.uid);
     for rule in [
-        format!("iifname \"{lp}\" ip saddr != {} drop", t.status["ip"].as_str().unwrap()),
-        format!("ip daddr vmap {{ {} : jump in4_0 }}", t.status["ip"].as_str().unwrap()),
+        format!(
+            "iifname \"{lp}\" ip saddr != {} drop",
+            t.status["ip"].as_str().unwrap()
+        ),
+        format!(
+            "ip daddr vmap {{ {} : jump in4_0 }}",
+            t.status["ip"].as_str().unwrap()
+        ),
     ] {
         assert!(rules.contains(&rule), "{rule} not in:\n{rules}");
     }
@@ -2162,11 +2169,8 @@ impl Cluster {
                         && i.labels.get(LABEL_TASK) == c.labels.get(LABEL_TASK)
                 });
                 if let Some(infra) = infra {
-                    node.sys.set_cgroup_cpu_percent(
-                        &cgroup_path(&infra.id, &c.id),
-                        pcpu,
-                        1 << 20,
-                    );
+                    node.sys
+                        .set_cgroup_cpu_percent(&cgroup_path(&infra.id, &c.id), pcpu, 1 << 20);
                 }
             }
         }

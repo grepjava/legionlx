@@ -431,9 +431,7 @@ async fn publish_pushes_the_index_only_when_every_host_succeeds() {
     assert!(!record.exists());
 
     // A host of another platform than it was named for.
-    let out = publish(vec!["linux/riscv64=one".to_owned()])
-        .await
-        .unwrap();
+    let out = publish(vec!["linux/riscv64=one".to_owned()]).await.unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("the host built"), "{err}");

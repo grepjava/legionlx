@@ -19,7 +19,12 @@ fn wireguard_mesh_configures_interface_and_peers() {
     let other_priv = sys.wg_genkey().unwrap();
     let other_pub = sys.wg_pubkey(&other_priv).unwrap();
 
-    let mesh = Mesh { subnet, private_key: privkey, port: 51820, nat: false };
+    let mesh = Mesh {
+        subnet,
+        private_key: privkey,
+        port: 51820,
+        nat: false,
+    };
     let peers = vec![
         Peer {
             subnet,

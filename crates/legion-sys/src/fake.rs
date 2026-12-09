@@ -179,12 +179,18 @@ impl FakeSys {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            s.program_outputs
-                .insert("crun".into(), "crun version 1.31
-".into());
-            s.program_outputs
-                .insert("nft".into(), "nftables v1.1.6
-".into());
+            s.program_outputs.insert(
+                "crun".into(),
+                "crun version 1.31
+"
+                .into(),
+            );
+            s.program_outputs.insert(
+                "nft".into(),
+                "nftables v1.1.6
+"
+                .into(),
+            );
         }
         sys
     }
@@ -211,8 +217,10 @@ impl FakeSys {
         }
         cur.memory_current = memory_current;
         let base = cur.cpu_usage_usec;
-        s.cgroup_cpu_rates
-            .insert(cgroup.to_owned(), (std::time::Instant::now(), base, percent));
+        s.cgroup_cpu_rates.insert(
+            cgroup.to_owned(),
+            (std::time::Instant::now(), base, percent),
+        );
     }
 
     pub fn cgroup_limits(&self, cgroup: &str) -> Option<CgroupLimits> {
@@ -367,7 +375,12 @@ must destroy them to overwrite it"
         let s = self.state();
         s.interfaces
             .get(&(None, name.to_owned()))
-            .or_else(|| s.interfaces.iter().find(|((_, n), _)| n == name).map(|(_, v)| v))
+            .or_else(|| {
+                s.interfaces
+                    .iter()
+                    .find(|((_, n), _)| n == name)
+                    .map(|(_, v)| v)
+            })
             .cloned()
     }
 
@@ -694,10 +707,7 @@ impl Sys for FakeSys {
 
     fn interface_destroy(&self, name: &str) -> Result<()> {
         let mut s = self.state();
-        let peer = s
-            .interface_mut("ip link delete", None, name)?
-            .peer
-            .clone();
+        let peer = s.interface_mut("ip link delete", None, name)?.peer.clone();
         s.interfaces.remove(&(None, name.to_owned()));
         s.wireguard.remove(name);
         for table in s.interface_routes.values_mut() {
@@ -1700,7 +1710,10 @@ impl Sys for FakeSys {
     fn mount_fs(&self, fstype: &str, source: &str, target: &str, _options: &str) -> Result<()> {
         let is_block = matches!(fstype, "ext4" | "xfs" | "btrfs");
         if is_block && !self.state().filesystems.contains_key(source) {
-            return Err(fail("mount", format!("{source}: wrong fs type or bad superblock")));
+            return Err(fail(
+                "mount",
+                format!("{source}: wrong fs type or bad superblock"),
+            ));
         }
         if is_block && self.state().unclean.contains(source) {
             return Err(fail(
@@ -1808,7 +1821,8 @@ impl Sys for FakeSys {
                 if s.failing.remove(&line) {
                     return Err(fail(program, "failed (fake)"));
                 }
-                s.filesystems.insert((*device).to_owned(), "ext4".to_owned());
+                s.filesystems
+                    .insert((*device).to_owned(), "ext4".to_owned());
                 return Ok(String::new());
             }
             ("targetctl", ["restore", _]) => {
@@ -2122,7 +2136,9 @@ impl Sys for FakeSys {
         let mut s = self.state();
         s.check_netns("ip link set name", netns)?;
         let ns_key = netns.map(str::to_owned);
-        if s.interfaces.contains_key(&(ns_key.clone(), new_name.to_owned())) {
+        if s.interfaces
+            .contains_key(&(ns_key.clone(), new_name.to_owned()))
+        {
             return Err(fail("ip link set name", "File exists"));
         }
         if new_name.len() > 15 {
@@ -2178,10 +2194,7 @@ impl Sys for FakeSys {
         if s.failing.remove("vip_add") {
             return Err(fail("ip addr replace", "failed (fake)"));
         }
-        s.vips
-            .entry(interface.to_owned())
-            .or_default()
-            .insert(addr);
+        s.vips.entry(interface.to_owned()).or_default().insert(addr);
         Ok(())
     }
 
@@ -2552,7 +2565,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(sys.cgroup_usage("legion/p1/app").unwrap().memory_current, 42);
+        assert_eq!(
+            sys.cgroup_usage("legion/p1/app").unwrap().memory_current,
+            42
+        );
         sys.cgroup_remove("legion/p1/app").unwrap();
         assert!(sys.cgroup_usage("legion/p1/app").is_err());
 
@@ -2570,7 +2586,11 @@ mod tests {
             ["10.200.3.5"]
         );
         sys.nft_delete_table("inet", "legion_test").unwrap();
-        assert!(sys.nft_list_table("inet", "legion_test").unwrap().is_empty());
+        assert!(
+            sys.nft_list_table("inet", "legion_test")
+                .unwrap()
+                .is_empty()
+        );
         assert!(sys.nft_set("inet", "legion_test", "backends").is_none());
 
         // ZFS

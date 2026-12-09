@@ -1,6 +1,6 @@
-use std::path::PathBuf;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use legion_build::Reference;
