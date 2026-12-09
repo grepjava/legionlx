@@ -212,7 +212,7 @@ impl Lab {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn postgres_moves_between_nodes() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::from_env();
@@ -410,7 +410,7 @@ impl Lab {
 /// again onto the full copy). Three managers, so a node's daemon can go;
 /// `n1` is paused, so the primary and its move are on the two VMs.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn a_move_cut_short_or_held_by_a_full_disk_loses_nothing() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::from_env();
@@ -645,7 +645,7 @@ fn kept(from: &std::path::Path, to: &std::path::Path) {
 /// comes back with what was written up to its backup, recovering as from
 /// a crash; the replica, given an empty Volume, copies the primary anew.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn postgres_is_restored_onto_replacement_hosts() {
     use std::time::Instant;
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
@@ -884,7 +884,7 @@ fn postgres_is_restored_onto_replacement_hosts() {
 /// there, and a new replica is made on the node made active for it, which
 /// is kept up to date as the primary is written to again.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn a_replicated_volume_carries_on_from_its_copy_when_its_host_is_lost() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::from_env();
@@ -1096,7 +1096,7 @@ echo \"$rules\" | grep -q '{host}' && echo \"$rules\" | grep -q '{other}' || {{ 
 /// with it, though nobody removed the node. Mended, the node starts nothing
 /// again and drops its old copy.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn a_replicated_volume_fails_over_on_its_own_when_its_node_is_cut_off() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::from_env();
@@ -1322,7 +1322,7 @@ fn in_turn(seen: &[String], want: &[&str]) -> bool {
 /// it ends, every row on the new node, the drain completed. Three
 /// managers, `n1` paused, as in the test of cut moves.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn a_drain_says_each_stage_and_refuses_a_cancel_past_the_switch_over() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::from_env();

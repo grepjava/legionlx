@@ -301,7 +301,7 @@ RULES
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, two more nodes and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, two more nodes and the image; see the module docs"]
 fn a_replicated_database_fails_over_and_its_old_primary_rejoins() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     // The desktop browser (tests/common/browser.rs), checked up front.

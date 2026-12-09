@@ -41,7 +41,7 @@ use std::time::Duration;
 use common::{LEGION, Lab, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const NS: &str = "logsink";
 
 /// Controllable loopback HTTP receiver capturing Grafana Loki push payloads.
@@ -152,7 +152,7 @@ fn running_tasks(lab: &Lab, service: &str) -> HashSet<String> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and pf on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and nftables on Linux; see the module docs"]
 fn multiplexed_service_logs_and_logsink_work_live() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");

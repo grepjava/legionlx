@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use common::{Lab, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const INGRESS: &str = "127.0.0.1:18082";
 
 struct HttpReply {
@@ -90,7 +90,7 @@ fn http_req(
 }
 
 #[test]
-#[ignore = "needs root, ZFS and pf on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and nftables on Linux; see the module docs"]
 fn weighted_routes_rewrites_headers_cors_and_rate_limits_work_live() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");
@@ -106,20 +106,6 @@ fn weighted_routes_rewrites_headers_cors_and_rate_limits_work_live() {
             "apiVersion: legion/v1
 kind: Namespace
 metadata: {{ name: canary }}
----
-apiVersion: legion/v1
-kind: Config
-metadata: {{ name: services, namespace: canary }}
-spec:
-  text: |
-    legion-web    8080/tcp
----
-apiVersion: legion/v1
-kind: Config
-metadata: {{ name: inetd-web, namespace: canary }}
-spec:
-  text: |
-    legion-web stream tcp nowait root /bin/sh sh /etc/legion/web.sh
 ---
 apiVersion: legion/v1
 kind: Config
@@ -154,11 +140,9 @@ spec:
     containers:
       - name: web
         image: {IMAGE}
-        command: [/usr/sbin/inetd, -d, -R, \"0\", /etc/inetd.conf]
+        command: [/bin/busybox, nc, -lk, -p, \"8080\", -e, /bin/sh, /etc/legion/web.sh]
         ports: [{{ name: http, containerPort: 8080 }}]
         configs:
-          - {{ name: services, target: /etc/services }}
-          - {{ name: inetd-web, target: /etc/inetd.conf }}
           - {{ name: web-sh, target: /etc/legion/web.sh }}
           - {{ name: tag-v1, target: /etc/legion/tag }}
         probes:
@@ -176,11 +160,9 @@ spec:
     containers:
       - name: web
         image: {IMAGE}
-        command: [/usr/sbin/inetd, -d, -R, \"0\", /etc/inetd.conf]
+        command: [/bin/busybox, nc, -lk, -p, \"8080\", -e, /bin/sh, /etc/legion/web.sh]
         ports: [{{ name: http, containerPort: 8080 }}]
         configs:
-          - {{ name: services, target: /etc/services }}
-          - {{ name: inetd-web, target: /etc/inetd.conf }}
           - {{ name: web-sh, target: /etc/legion/web.sh }}
           - {{ name: tag-v2, target: /etc/legion/tag }}
         probes:

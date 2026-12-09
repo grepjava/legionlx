@@ -30,7 +30,7 @@ use legion_api::Kind;
 use legion_api::admit::admit;
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const INGRESS_HTTP: &str = "127.0.0.1:18084";
 const INGRESS_TLS: &str = "127.0.0.1:18444";
 const NS: &str = "imp";
@@ -173,7 +173,7 @@ fn imperative_dry_run_emits_valid_yaml_without_cluster() {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and pf on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and nftables on Linux; see the module docs"]
 fn imperative_run_and_expose_deploy_https_service_live() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");
@@ -213,7 +213,6 @@ fn imperative_run_and_expose_deploy_https_service_live() {
 
     step("deploy HTTPS Service + Volume + Route in a single `legion run` command");
     let server_script = r#"mkdir -p /etc/legion /var/data && \
-printf 'legion-web 8080/tcp\n' >> /etc/services && \
 cat <<'EOF' > /etc/legion/web.sh
 #!/bin/sh
 read -r method path proto
@@ -222,9 +221,8 @@ while read -r line; do
 done
 printf 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n%s %s\n' "$MSG" "$path"
 EOF
-printf 'legion-web stream tcp nowait root /bin/sh sh /etc/legion/web.sh\n' > /etc/inetd.conf && \
 touch /var/data/mounted && \
-exec /usr/sbin/inetd -d -R 0 /etc/inetd.conf"#;
+exec /bin/busybox nc -lk -p 8080 -e /bin/sh /etc/legion/web.sh"#;
 
     let out = lab.ok(&[
         "run",

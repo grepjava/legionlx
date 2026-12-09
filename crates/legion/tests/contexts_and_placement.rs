@@ -35,7 +35,7 @@ use std::process::{Command, Output, Stdio};
 use common::{LEGION, Lab, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const NS: &str = "ctxtest";
 
 fn run_ctx(contexts_file: &Path, args: &[&str]) -> Output {
@@ -175,7 +175,7 @@ fn cli_context_lifecycle_and_permissions() {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and pf on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and nftables on Linux; see the module docs"]
 fn contexts_and_max_replicas_per_node_work_live() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");

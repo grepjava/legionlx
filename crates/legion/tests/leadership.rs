@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use common::{Lab, PORT, Role, text, wait};
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 
 /// A pod that must not run twice, on n2.
 const GUARD: &str = r#"
@@ -81,7 +81,7 @@ fn guard(lab: &Lab, server: &str) -> Option<(String, u64)> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and two more FreeBSD machines; see tests/cluster.rs"]
+#[ignore = "needs root, ZFS and two more Linux machines; see tests/cluster.rs"]
 fn a_pod_that_must_not_run_twice_outlives_its_leader_lost() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");
@@ -209,7 +209,7 @@ fn a_pod_that_must_not_run_twice_outlives_its_leader_lost() {
 /// its data directory), it keeps leadership instead, back within its
 /// lease.
 #[test]
-#[ignore = "needs root, ZFS and two more FreeBSD machines; see tests/cluster.rs"]
+#[ignore = "needs root, ZFS and two more Linux machines; see tests/cluster.rs"]
 fn a_leader_stopping_hands_leadership_on_and_one_restarting_keeps_it() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use common::{Lab, text, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const INGRESS: &str = "127.0.0.1:18081";
 
 fn git(dir: &Path, args: &[&str]) {
@@ -151,20 +151,6 @@ fn write_v1_manifests(deploy: &Path) {
         deploy.join("01-configs.yaml"),
         "apiVersion: legion/v1
 kind: Config
-metadata: { name: services }
-spec:
-  text: |
-    legion-web    8080/tcp
----
-apiVersion: legion/v1
-kind: Config
-metadata: { name: inetd-web }
-spec:
-  text: |
-    legion-web stream tcp nowait root /bin/sh sh /etc/legion/web.sh
----
-apiVersion: legion/v1
-kind: Config
 metadata: { name: web-sh }
 spec:
   text: |
@@ -196,11 +182,9 @@ spec:
     containers:
       - name: web
         image: {IMAGE}
-        command: [/usr/sbin/inetd, -d, -R, \"0\", /etc/inetd.conf]
+        command: [/bin/busybox, nc, -lk, -p, \"8080\", -e, /bin/sh, /etc/legion/web.sh]
         ports: [{{ name: http, containerPort: 8080 }}]
         configs:
-          - {{ name: services, target: /etc/services }}
-          - {{ name: inetd-web, target: /etc/inetd.conf }}
           - {{ name: web-sh, target: /etc/legion/web.sh }}
           - {{ name: banner, target: /etc/legion/banner }}
         probes:
@@ -228,7 +212,7 @@ spec:
 }
 
 #[test]
-#[ignore = "needs root, ZFS, pf and git on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS, nftables and git on Linux; see the module docs"]
 fn a_git_repo_reconciles_heals_drift_and_prunes() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");

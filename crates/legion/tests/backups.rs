@@ -19,7 +19,7 @@ mod common;
 use common::{Lab, text, vm};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 /// The user and dataset on n3 that backups go to.
 const BK_USER: &str = "legionbk";
 const BK_DATASET: &str = "llab/backups";
@@ -183,7 +183,7 @@ impl Drop for Cleanup<'_> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS on FreeBSD and two more nodes; see tests/common/mod.rs"]
+#[ignore = "needs root, ZFS on Linux and two more nodes; see tests/common/mod.rs"]
 fn volumes_keep_scheduled_snapshots_and_backups_that_restore() {
     let mut lab = Lab::from_env();
     lab.three_nodes(&[]);

@@ -161,7 +161,7 @@ impl Lab {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_archive_runs_as_exported() {
     let mut lab = Lab::from_env();
     let builder = Local::new(&lab, &[]);
@@ -232,7 +232,7 @@ fn a_local_archive_runs_as_exported() {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_push_is_what_legion_runs() {
     let mut lab = Lab::from_env();
     let registry = Registry::start(&lab);
@@ -438,7 +438,7 @@ fn a_writer_back_after_another_is_two_writers() {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_image_keeps_its_data_through_a_drain() {
     let mut lab = Lab::from_env();
     let builder = Local::new(&lab, &[]);
@@ -566,7 +566,7 @@ impl Lab {
 /// receives. The part is sent again, and the moved task has every byte and
 /// every line. `n1` is paused, so the task and its move are on the VMs.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_image_keeps_its_data_through_a_cut_move() {
     let mut lab = Lab::from_env();
     let builder = Local::new(&lab, &[]);
@@ -759,7 +759,7 @@ impl Lab {
 /// ImagePolicy wanting `legion local`'s key runs what `legion local` signed, and holds what
 /// it did not, or what it cannot check, the old tasks running.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_signature_is_what_legion_checks() {
     let mut lab = Lab::from_env();
     let registry = Registry::start(&lab);
@@ -1103,7 +1103,7 @@ impl Lab {
 /// same digest; a restore applies the Service again, and the policy checks
 /// the signature again before its task runs.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_image_goes_from_build_to_recovery() {
     let mut lab = Lab::from_env();
     let registry = Registry::start(&lab);
@@ -1519,7 +1519,7 @@ impl Lab {
 /// index of arm64 alone is refused once on each node, then waits, until
 /// the service runs other images.
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root and ZFS on Linux and two more nodes; see the module docs"]
 fn a_local_index_runs_each_nodes_platform() {
     let mut lab = Lab::from_env();
     let registry = Registry::start(&lab);

@@ -64,7 +64,7 @@ fn now_ms() -> i64 {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and two more FreeBSD machines; see tests/cluster.rs"]
+#[ignore = "needs root, ZFS and two more Linux machines; see tests/cluster.rs"]
 fn a_weeks_usage_outlives_a_change_of_leader() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

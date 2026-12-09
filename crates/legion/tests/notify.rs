@@ -112,7 +112,7 @@ fn leader(lab: &Lab, server: &str) -> Option<String> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and two more FreeBSD machines; see tests/cluster.rs"]
+#[ignore = "needs root, ZFS and two more Linux machines; see tests/cluster.rs"]
 fn a_node_down_reaches_a_webhook_once_across_a_change_of_leader() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

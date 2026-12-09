@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use common::{Lab, text, wait};
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const NS: &str = "extsec";
 
 struct VaultState {
@@ -222,7 +222,7 @@ fn exec_read(lab: &Lab, task: &str, cmd: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and pf on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and nftables on Linux; see the module docs"]
 fn auto_rollout_age_and_vault_external_secrets_work_live() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");

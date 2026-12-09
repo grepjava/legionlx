@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use common::{Lab, Role, text, wait};
 use serde_json::Value;
 
-const BASE_IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const BASE_IMAGE: &str = "docker.io/library/debian:bookworm";
 
 fn https_get_with_ca(addr: &str, ca_file: &std::path::Path, path: &str) -> String {
     let req = format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -140,7 +140,7 @@ fn wait_mtls(
 }
 
 #[test]
-#[ignore = "needs root, ZFS, pf and a multi-node FreeBSD cluster lab"]
+#[ignore = "needs root, ZFS, nftables and a multi-node Linux cluster lab"]
 fn workload_identities_mount_mtls_rbac_oidc_and_auto_rotate_without_restart() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

@@ -33,7 +33,7 @@ use std::time::Duration;
 use common::{Lab, Role, wait};
 use serde_json::Value;
 
-const BASE_IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const BASE_IMAGE: &str = "docker.io/library/alpine:3.21";
 
 fn http_get(addr: &str, host: &str) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
@@ -62,18 +62,16 @@ fn http_get(addr: &str, host: &str) -> Result<(u16, String), String> {
 fn containerfile(banner: &str) -> String {
     format!(
         "FROM {BASE_IMAGE}\n\
-         RUN printf 'legion-web 8080/tcp\\n' > /etc/services && \
-         printf 'legion-web stream tcp nowait root /bin/sh sh /usr/local/bin/web.sh\\n' > /etc/inetd.conf && \
-         printf '%s\\n' '{banner}' > /etc/banner && \
+         RUN printf '%s\\n' '{banner}' > /etc/banner && \
          mkdir -p /usr/local/bin && \
          printf '#!/bin/sh\\nread -r m p r\\nwhile read -r l; do [ -z \"$(printf %%s \"$l\" | tr -d \"\\\\r\")\" ] && break; done\\nb=$(cat /etc/banner)\\nprintf \"HTTP/1.0 200 OK\\\\r\\\\nContent-Type: text/plain\\\\r\\\\n\\\\r\\\\n%%s\\\\n\" \"$b\"\\n' > /usr/local/bin/web.sh && \
          chmod 0755 /usr/local/bin/web.sh\n\
-         CMD [\"/usr/sbin/inetd\", \"-d\", \"-R\", \"0\", \"/etc/inetd.conf\"]\n"
+         CMD [\"/bin/busybox\", \"nc\", \"-lk\", \"-p\", \"8080\", \"-e\", \"/bin/sh\", \"/usr/local/bin/web.sh\"]\n"
     )
 }
 
 #[test]
-#[ignore = "needs root, ZFS, pf and a multi-node FreeBSD cluster lab"]
+#[ignore = "needs root, ZFS, nftables and a multi-node Linux cluster lab"]
 fn cluster_registry_builds_pulls_rolls_out_and_gcs_without_secrets() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

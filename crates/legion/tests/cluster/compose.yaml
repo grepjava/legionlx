@@ -1,5 +1,5 @@
 # The phase 2 exit test's app (PHASE.md), as a compose file: made from
-# FreeBSD base tools only, inetd running a small sh script per connection.
+# Alpine/BusyBox tools only, nc running a small sh script per connection.
 #
 #   web  HTTP on 8080, published on port 30080 of every node. /healthz, and
 #        / answering `web <version> <task> api <task>`, asking api by name.
@@ -9,17 +9,15 @@
 # time. Both run three replicas, spread over the three nodes.
 services:
   web:
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
-    command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+    image: docker.io/library/alpine:3.21
+    command: [/bin/busybox, nc, -lk, -p, "8080", -e, /bin/sh, /etc/legion/web.sh]
     environment:
       VERSION: "${WEB_VERSION:-1}"
     ports: ["30080:8080"]
     configs:
-      - { source: services, target: /etc/services }
-      - { source: inetd-web, target: /etc/inetd.conf }
       - { source: web-sh, target: /etc/legion/web.sh }
     healthcheck:
-      test: ["CMD-SHELL", "printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' | nc -N -w 2 127.0.0.1 8080 | grep -q '200 OK'"]
+      test: ["CMD-SHELL", "printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n' | nc -w 2 127.0.0.1 8080 | grep -q '200 OK'"]
       interval: 2s
       timeout: 3s
       retries: 3
@@ -28,11 +26,8 @@ services:
       update_config: { parallelism: 1, delay: 2s, order: start-first, failure_action: rollback, monitor: 5s }
       resources: { limits: { memory: 128M, pids: 64 } }
   api:
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
-    command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
-    configs:
-      - { source: services, target: /etc/services }
-      - { source: inetd-api, target: /etc/inetd.conf }
+    image: docker.io/library/alpine:3.21
+    command: [/bin/busybox, nc, -lk, -p, "7000", -e, /bin/hostname]
     deploy:
       replicas: 3
       resources: { limits: { memory: 64M, pids: 64 } }
@@ -42,27 +37,13 @@ services:
       pod:
         containers:
           - name: api
-            image: docker.io/freebsd/freebsd-notoolchain:15.1
-            command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+            image: docker.io/library/alpine:3.21
+            command: [/bin/busybox, nc, -lk, -p, "7000", -e, /bin/hostname]
             ports: [{ containerPort: 7000 }]
-            configs:
-              - { name: services, target: /etc/services }
-              - { name: inetd-api, target: /etc/inetd.conf }
             probes:
               readiness: { tcp: { port: 7000 }, period: 2s }
             resources: { limits: { memory: 64Mi, maxproc: 64 } }
 configs:
-  services:
-    # inetd takes service names, not port numbers.
-    content: |
-      legion-web    8080/tcp
-      legion-api    7000/tcp
-  inetd-web:
-    content: |
-      legion-web stream tcp nowait root /bin/sh sh /etc/legion/web.sh
-  inetd-api:
-    content: |
-      legion-api stream tcp nowait root /bin/hostname hostname
   web-sh:
     content: |
       # One HTTP/1.0 request on stdin, the response on stdout.
@@ -74,9 +55,7 @@ configs:
       case "$$path" in
         /healthz) reply "200 OK" ok ;;
         /) t0=$$(date +%s)
-           # 4 s: pf drops a SYN that lands on a port whose old state
-           # lingers, now and then, and TCP sends it again a second later.
-           api=$$(nc -N -w 4 api 7000 </dev/null); rc=$$?
+           api=$$(nc -w 4 api 7000 </dev/null); rc=$$?
            if [ -n "$$api" ]; then
              reply "200 OK" "web $$VERSION $$(hostname) api $$api"
            else

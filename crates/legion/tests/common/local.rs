@@ -115,7 +115,7 @@ impl Local {
         let ctx = dir.join(id);
         std::fs::create_dir_all(&ctx).unwrap();
         let mut containerfile =
-            String::from("FROM docker.io/freebsd/freebsd-runtime:15.1\nCOPY id /id\n");
+            String::from("FROM docker.io/library/alpine:3.21\nCOPY id /id\n");
         for (name, body) in files {
             std::fs::write(ctx.join(name), body).unwrap();
             containerfile.push_str(&format!("COPY {name} /{name}\n"));

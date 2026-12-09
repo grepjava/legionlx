@@ -68,7 +68,7 @@ fn reached(lab: &Lab, namespace: &str, published: u64) -> Option<String> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS on FreeBSD and the internet; see the module docs"]
+#[ignore = "needs root, ZFS on Linux and the internet; see the module docs"]
 fn apps_of_the_catalog_deploy_and_answer() {
     let mut lab = Lab::local();
     lab.start_host(&[]);

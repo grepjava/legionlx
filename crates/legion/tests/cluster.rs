@@ -120,7 +120,7 @@ impl Load {
 }
 
 #[test]
-#[ignore = "needs root, bhyve guests and ZFS on FreeBSD; see the module docs"]
+#[ignore = "needs root, bhyve guests and ZFS on Linux; see the module docs"]
 fn app_updates_and_survives_losing_a_node() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");
@@ -411,7 +411,7 @@ fn kept(lab: &Lab, name: &str, before: &BTreeSet<(String, u64, String)>) {
 /// resolver outlives the daemon, the app answers throughout, and the pods
 /// are adopted again. Then the upgraded cluster updates the app.
 #[test]
-#[ignore = "needs root, the lab's VMs and ZFS on FreeBSD; see the module docs"]
+#[ignore = "needs root, the lab's VMs and ZFS on Linux; see the module docs"]
 fn the_cluster_upgrades_one_node_at_a_time() {
     let previous = std::env::var("LEGION_PREVIOUS").expect("set LEGION_PREVIOUS");
     assert!(Path::new(&previous).is_file(), "{previous} is no file");
@@ -810,7 +810,7 @@ fn conn_states(lab: &Lab, when: &str) {
 /// pods to the VIP as the upgrade drill's web asks api, all answer. Each
 /// node is restarted in turn, this one last.
 #[test]
-#[ignore = "needs root, the lab's VMs and ZFS on FreeBSD; see the module docs"]
+#[ignore = "needs root, the lab's VMs and ZFS on Linux; see the module docs"]
 fn connections_outlive_daemon_restarts() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

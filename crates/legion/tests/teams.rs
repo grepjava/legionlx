@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use common::{Lab, Role, text, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 const METRICS: &str = "127.0.0.1:7472";
 
 /// A team: its user's credentials and its namespace.
@@ -55,18 +55,6 @@ fn app(namespace: &str, published: u16) -> String {
         r#"
 apiVersion: legion/v1
 kind: Config
-metadata: {{ name: services, namespace: {namespace} }}
-spec:
-  text: "legion-name 8080/tcp\n"
----
-apiVersion: legion/v1
-kind: Config
-metadata: {{ name: inetd, namespace: {namespace} }}
-spec:
-  text: "legion-name stream tcp nowait root /bin/sh sh /etc/legion/name.sh\n"
----
-apiVersion: legion/v1
-kind: Config
 metadata: {{ name: name-sh, namespace: {namespace} }}
 spec:
   text: "echo \"$TEAM $(hostname)\"\n"
@@ -86,12 +74,10 @@ spec:
     containers:
       - name: web
         image: {IMAGE}
-        command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+        command: [/bin/busybox, nc, -lk, -p, "8080", -e, /bin/sh, /etc/legion/name.sh]
         env: [{{ name: TEAM, value: {namespace} }}]
         ports: [{{ containerPort: 8080 }}]
         configs:
-          - {{ name: services, target: /etc/services }}
-          - {{ name: inetd, target: /etc/inetd.conf }}
           - {{ name: name-sh, target: /etc/legion/name.sh }}
         probes:
           readiness: {{ tcp: {{ port: 8080 }}, period: 2s }}
@@ -224,7 +210,7 @@ fn line_from(lab: &Lab, vm: usize, host: &str, port: u16) -> String {
 }
 
 #[test]
-#[ignore = "needs root, ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root, ZFS on Linux and two more nodes; see the module docs"]
 fn two_teams_share_a_cluster() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

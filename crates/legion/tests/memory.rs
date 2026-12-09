@@ -115,7 +115,7 @@ fn agent_kills(lab: &Lab) -> usize {
 }
 
 #[test]
-#[ignore = "needs root and ZFS on FreeBSD, and the image; see the module docs"]
+#[ignore = "needs root and ZFS on Linux, and the image; see the module docs"]
 fn postgres_under_a_memory_limit() {
     let image = std::env::var("LEGION_PG_IMAGE").expect("set LEGION_PG_IMAGE");
     let mut lab = Lab::local();

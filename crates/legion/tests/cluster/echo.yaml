@@ -1,18 +1,15 @@
 # Connections held across daemon restarts (cluster.rs,
-# connections_outlive_daemon_restarts), FreeBSD base tools only.
+# connections_outlive_daemon_restarts), Alpine/BusyBox tools only.
 #
-#   echo    inetd running cat per connection on port 7000: what is sent
+#   echo    busybox nc running cat per connection on port 7000: what is sent
 #           comes back. Reached by its pods' addresses and through its VIP.
 #   client  one connection to echo's VIP, held for as long as the pod
 #           runs: a line a second sent, each echoed line logged as
 #           `echo <seconds>`. `LOST` once the connection ends.
 services:
   echo:
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
-    command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
-    configs:
-      - { source: services, target: /etc/services }
-      - { source: inetd-echo, target: /etc/inetd.conf }
+    image: docker.io/library/alpine:3.21
+    command: [/bin/busybox, nc, -lk, -p, "7000", -e, /bin/cat]
     deploy:
       replicas: 3
       resources: { limits: { memory: 64M, pids: 64 } }
@@ -21,17 +18,14 @@ services:
       pod:
         containers:
           - name: echo
-            image: docker.io/freebsd/freebsd-notoolchain:15.1
-            command: [/usr/sbin/inetd, -d, -R, "0", /etc/inetd.conf]
+            image: docker.io/library/alpine:3.21
+            command: [/bin/busybox, nc, -lk, -p, "7000", -e, /bin/cat]
             ports: [{ containerPort: 7000 }]
-            configs:
-              - { name: services, target: /etc/services }
-              - { name: inetd-echo, target: /etc/inetd.conf }
             probes:
               readiness: { tcp: { port: 7000 }, period: 2s }
             resources: { limits: { memory: 64Mi, maxproc: 64 } }
   client:
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
+    image: docker.io/library/alpine:3.21
     command:
       - /bin/sh
       - -c
@@ -46,9 +40,9 @@ services:
       resources: { limits: { memory: 64M, pids: 64 } }
   idler:
     # As client, but a line every 45 s: a pooled connection, idle longer
-    # than pf keeps a state that has seen one side only (tcp.opening, 30 s).
-    # Each echoed line logged as `idle <seconds>`, `LOST` once it ends.
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
+    # than short half-open timeouts. Each echoed line logged as
+    # `idle <seconds>`, `LOST` once it ends.
+    image: docker.io/library/alpine:3.21
     command:
       - /bin/sh
       - -c
@@ -65,7 +59,7 @@ services:
     # upgrade drill: `FAIL <seconds> after <n>s rc=<exit> <output>` for each
     # not echoed within 10 s, `SLOW <seconds> after <n>s` for one echoed in
     # 2 s or more, `dialed <n>` every 50.
-    image: docker.io/freebsd/freebsd-notoolchain:15.1
+    image: docker.io/library/alpine:3.21
     command:
       - /bin/sh
       - -c
@@ -73,7 +67,7 @@ services:
         n=0;
         while :; do
         t0=$$(date +%s);
-        r=$$(echo hi | nc -N -w 10 echo 7000 2>&1); rc=$$?; t=$$(( $$(date +%s) - t0 ));
+        r=$$(echo hi | nc -w 10 echo 7000 2>&1); rc=$$?; t=$$(( $$(date +%s) - t0 ));
         if [ "$$r" != hi ]; then echo "FAIL $$t0 after $${t}s rc=$$rc $$r";
         elif [ $$t -ge 2 ]; then echo "SLOW $$t0 after $${t}s"; fi;
         n=$$((n+1)); [ $$((n % 50)) = 0 ] && echo "dialed $$n";
@@ -82,10 +76,3 @@ services:
     deploy:
       replicas: 3
       resources: { limits: { memory: 64M, pids: 64 } }
-configs:
-  services:
-    content: |
-      legion-echo   7000/tcp
-  inetd-echo:
-    content: |
-      legion-echo stream tcp nowait root /bin/cat cat

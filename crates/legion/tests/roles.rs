@@ -10,7 +10,7 @@ mod common;
 
 use common::{Lab, text, wait};
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 
 /// Three tasks, one per node as the scheduler spreads them.
 fn app() -> String {
@@ -70,7 +70,7 @@ fn voters(lab: &Lab) -> usize {
 }
 
 #[test]
-#[ignore = "needs root, ZFS on FreeBSD and two more nodes; see the module docs"]
+#[ignore = "needs root, ZFS on Linux and two more nodes; see the module docs"]
 fn a_worker_and_a_manager_change_roles_in_place() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");

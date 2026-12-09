@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use common::{Lab, rctl_usage, text, wait};
 use serde_json::Value;
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 
 /// A Service of one task running `script`, with `limits` (YAML, as the
 /// container's `resources.limits`).
@@ -98,7 +98,7 @@ fn cpu_share(jails: &[&str], secs: u64) -> Vec<f64> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and kern.racct.enable on FreeBSD; see the module docs"]
+#[ignore = "needs root, ZFS and cgroups v2 on Linux; see the module docs"]
 fn limits_hold_what_wants_more() {
     let mut lab = Lab::local();
     let step = |what: &str| eprintln!("--- {what}");
@@ -150,11 +150,18 @@ fn limits_hold_what_wants_more() {
     // Counted from the host: past the limit the container can't fork a
     // counter either.
     let sleeps = || {
-        let out = std::process::Command::new("pgrep")
-            .args(["-j", &jail, "-x", "sleep"])
-            .output()
-            .unwrap();
-        text(&out.stdout).lines().count()
+        let procs = std::path::Path::new("/sys/fs/cgroup")
+            .join(jail.trim_start_matches('/'))
+            .join("cgroup.procs");
+        std::fs::read_to_string(procs)
+            .unwrap_or_default()
+            .lines()
+            .filter(|pid| {
+                std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|c| c.trim() == "sleep")
+                    .unwrap_or(false)
+            })
+            .count()
     };
     let (started, err) = std::thread::scope(|s| {
         let asking = s.spawn(|| {

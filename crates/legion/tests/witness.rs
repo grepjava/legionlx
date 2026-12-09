@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use common::{Lab, PORT, Role, text, wait};
 
-const IMAGE: &str = "docker.io/freebsd/freebsd-notoolchain:15.1";
+const IMAGE: &str = "docker.io/library/alpine:3.21";
 
 fn app(replicas: u32) -> String {
     format!(
@@ -74,7 +74,7 @@ fn running(lab: &Lab, server: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs root, ZFS and two more FreeBSD machines; see tests/cluster.rs"]
+#[ignore = "needs root, ZFS and two more Linux machines; see tests/cluster.rs"]
 fn a_witness_keeps_the_quorum_and_a_full_manager_takes_over() {
     let mut lab = Lab::from_env();
     let step = |what: &str| eprintln!("--- {what}");
