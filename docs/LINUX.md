@@ -2,14 +2,14 @@
 
 Legion (`legionlx`) runs natively on Linux using **crun** (or **runc**),
 **cgroups v2**, **nftables** (`table inet legion`), **WireGuard**, and
-**OpenZFS**.
+either **OpenZFS** (`--zfs-root`) or plain host directories (`--no-zfs`).
 
 ## Host requirements
 
 - **Kernel**: Linux 5.15+ with unified **cgroups v2** (`/sys/fs/cgroup/cgroup.controllers`)
 - **OCI runtime**: `crun` (default) or `runc` (`--oci-runtime runc`)
 - **Networking**: `nftables` (`nft`), `iproute2` (`ip`), `wireguard-tools` (`wg`), `conntrack`
-- **Storage**: OpenZFS (`zfs`, `zpool`) for image layers, container rootfs clones, Volumes, and snapshots
+- **Storage**: OpenZFS (`zfs`, `zpool`) for instant copy-on-write image layers, container rootfs clones, Volumes, snapshots, replicas, and live volume moves — or `--no-zfs` (`LEGION_NO_ZFS=1`) to store images, container rootfs, and persistent Volumes in plain host directories under `--data-dir` (XFS, ext4, etc.)
 - **Optional storage exports**: `nfs-kernel-server` / `nfs-utils` (NFS), `open-iscsi` / `iscsi-initiator-utils` (iSCSI client), `targetcli` / `rtslib-fb` (LIO iSCSI target)
 
 ### Install prerequisites
@@ -48,16 +48,24 @@ sudo apt-get install -y zfsutils-linux nfs-kernel-server open-iscsi targetcli-fb
    `net.bridge.bridge-nf-call-ip6tables = 1`) so pod NetworkPolicy rules apply
    cleanly across `legion0`.
 
-2. **Create an OpenZFS dataset** for Legion images, clones, and volumes:
+2. **Choose storage mode**:
 
-   ```sh
-   sudo zfs create -o mountpoint=none tank/legion
-   ```
+   - **With OpenZFS (recommended for full storage features)** — create an OpenZFS dataset for Legion images, clones, and volumes:
+
+     ```sh
+     sudo zfs create -o mountpoint=none tank/legion
+     ```
+
+   - **Without OpenZFS (`--no-zfs`)** — skip creating a ZFS dataset; Legion will store images, container rootfs, and persistent Volumes in plain directories under `--data-dir` (`/var/lib/legion`).
 
 3. **Verify the host with `legion doctor`**:
 
    ```sh
+   # With OpenZFS:
    sudo legion doctor --zfs-root tank/legion
+
+   # Without OpenZFS:
+   sudo legion doctor --no-zfs
    ```
 
    Pass `--oci-runtime runc` if using `runc` instead of `crun`.
@@ -78,12 +86,45 @@ sudo systemctl enable --now legion.service
 ```
 
 Edit `/etc/default/legion` (or `/etc/sysconfig/legion`) to set `LEGION_OPTS`,
-including `--zfs-root tank/legion`, `--advertise <node-ip>`, and optional flags
-such as `--console-listen`, `--ingress-listen`, `--vip`, or `--oci-runtime`.
+including `--zfs-root tank/legion` (or `--no-zfs`), `--advertise <node-ip>`,
+and optional flags such as `--console-listen`, `--ingress-listen`, `--vip`,
+or `--oci-runtime`.
 
 `legion.service` sets `KillMode=process` and `Delegate=yes` so running
 container supervisors (`legion crun-shim`) survive daemon restarts and are
 adopted cleanly when the daemon comes back up.
+
+## Running without OpenZFS (`--no-zfs`)
+
+On hosts without OpenZFS (for example stock RHEL/Rocky/AlmaLinux or Ubuntu
+systems using XFS or ext4), start the daemon with `--no-zfs` (or set
+`LEGION_NO_ZFS=1`; mutually exclusive with `--zfs-root`):
+
+```sh
+sudo legion daemon --data-dir /var/lib/legion --run-dir /run/legion --no-zfs
+```
+
+When `--no-zfs` is active, the node stores state in plain host directories
+under `--data-dir`:
+
+- `<data-dir>/images/` — OCI image store (`legion image load <FILE> --no-zfs` loads offline archives directly here)
+- `<data-dir>/containers/` — container rootfs copies
+- `<data-dir>/volumes/<namespace>/<name>/` — persistent local `Volume` data
+
+**Supported on `--no-zfs` nodes:**
+- Full OCI container orchestration (`Service`, `Job`, `CronJob`, `Build`, `Route`, `Ingress`, `NetworkPolicy`, WireGuard mesh, VIPs, web console, built-in registry)
+- Persistent `Volume` objects and stateful `volumeClaims` bound to the node's local filesystem
+- External/remote NFS and iSCSI volume mounts, plus volume plugins (`hostpath`, `sshfs`, `rclone`)
+
+**Requires OpenZFS (avoided by the scheduler on `--no-zfs` nodes and rejected if forced):**
+- ZFS volume snapshots, rollback, clone, and `update.snapshot`
+- ZFS-replicated volumes (`replica`), live `legion volume move` between nodes, and ZFS `backup` / `restore`
+- `volumeMode: block` (ZFS zvols) and node-provisioned ZFS NFS/iSCSI exports
+
+In mixed clusters containing both OpenZFS and `--no-zfs` nodes, the scheduler
+automatically places ZFS-only workloads and replicas onto OpenZFS nodes while
+allowing stateless services and plain persistent volumes to run on `--no-zfs`
+nodes.
 
 ## Bootstrapping a cluster
 

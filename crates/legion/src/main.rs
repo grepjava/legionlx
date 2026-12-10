@@ -96,6 +96,16 @@ enum Command {
         /// ZFS dataset for images, containers and volumes, e.g. `zroot/legion`.
         #[arg(long)]
         zfs_root: Option<String>,
+        /// Use plain host directories under `--data-dir` instead of ZFS
+        /// (`LEGION_NO_ZFS=1`, `yes` or `true`). ZFS-only features (snapshots,
+        /// replicas, live volume moves, ZFS backups, block zvols) are disabled
+        /// on this node.
+        #[arg(
+            long,
+            env = "LEGION_NO_ZFS",
+            value_parser = clap::builder::FalseyValueParser::new()
+        )]
+        no_zfs: bool,
         /// OCI container runtime executable (`crun` by default; `runc` is also compatible).
         #[arg(long, default_value = "crun", env = "LEGION_OCI_RUNTIME")]
         oci_runtime: PathBuf,
@@ -353,6 +363,9 @@ enum Command {
         /// The dataset the daemon would use.
         #[arg(long)]
         zfs_root: Option<String>,
+        /// Skip the ZFS check (for nodes running `legion daemon --no-zfs`).
+        #[arg(long, conflicts_with = "zfs_root")]
+        no_zfs: bool,
         /// OCI container runtime executable to check (`crun` by default).
         #[arg(long, default_value = "crun", env = "LEGION_OCI_RUNTIME")]
         oci_runtime: String,
@@ -847,7 +860,8 @@ enum Command {
 pub enum ImageCommand {
     /// Load an image from an OCI archive (`podman save --format
     /// oci-archive`) into this node's image store, beside a running daemon
-    /// or not (`--zfs-root`), or stream it to a cluster node (`--node`).
+    /// or not (`--zfs-root` or `--no-zfs`), or stream it to a cluster node
+    /// (`--node`).
     Load {
         file: PathBuf,
         /// Its name; by default the one the archive gives.
@@ -856,8 +870,11 @@ pub enum ImageCommand {
         #[arg(long, default_value = "/var/lib/legion")]
         data_dir: PathBuf,
         /// The daemon's `--zfs-root` (when loading directly on this host).
-        #[arg(long, required_unless_present = "node")]
+        #[arg(long, required_unless_present_any = ["node", "no_zfs"])]
         zfs_root: Option<String>,
+        /// Load into plain host directory storage under `--data-dir` instead of ZFS.
+        #[arg(long, conflicts_with_all = ["zfs_root", "node"])]
+        no_zfs: bool,
         /// Stream the archive over the cluster API onto NODE instead.
         #[arg(long)]
         node: Option<String>,
@@ -1505,15 +1522,23 @@ pub const CRUN_SHIM: &str = "crun-shim";
 
 /// The program, and the arguments before each of its commands, a builder
 /// node builds images with: `program` if given, else this legion's `local`.
-fn builder_command(program: Option<String>, args: Vec<String>) -> Vec<String> {
-    let program = program.map(|p| vec![p]).unwrap_or_else(|| {
+fn builder_command(program: Option<String>, args: Vec<String>, no_zfs: bool) -> Vec<String> {
+    let default_local = program.is_none();
+    let mut cmd = program.map(|p| vec![p]).unwrap_or_else(|| {
         let exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| "legion".to_owned());
         vec![exe, "local".to_owned()]
     });
-    program.into_iter().chain(args).collect()
+    let sets_storage = args
+        .iter()
+        .any(|a| a == "--no-zfs" || a == "--zfs-root" || a.starts_with("--zfs-root="));
+    if default_local && no_zfs && !sets_storage {
+        cmd.push("--no-zfs".to_owned());
+    }
+    cmd.extend(args);
+    cmd
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1584,6 +1609,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             node_name,
             infra_image,
             zfs_root,
+            no_zfs,
             oci_runtime,
             managers,
             metrics_listen,
@@ -1678,6 +1704,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 node_name,
                 infra_image,
                 zfs_root,
+                no_zfs,
                 oci_runtime,
                 managers,
                 metrics_listen,
@@ -1692,7 +1719,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 iscsi_targets,
                 iscsi_portal_group,
                 iscsi_portal,
-                builder: builder_command(builder, builder_args),
+                builder: builder_command(builder, builder_args, no_zfs),
                 insecure_registries,
                 acme_allow_private_dns,
                 audit: legion_manager::AuditRetention {
@@ -1739,10 +1766,14 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     file,
                     name,
                     data_dir,
-                    zfs_root: Some(zfs_root),
+                    zfs_root,
+                    no_zfs,
                     node: None,
                 },
-        } => daemon::load_image(&file, name.as_deref(), &data_dir, &zfs_root).await,
+        } => {
+            let root = (!no_zfs).then_some(zfs_root).flatten();
+            daemon::load_image(&file, name.as_deref(), &data_dir, root.as_deref()).await
+        }
         Command::App {
             command: AppCommand::List { category, catalog },
         } => app::list(&catalog, category.as_deref()).await,
@@ -1784,11 +1815,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         } => app::dry_run(&catalog, &app, &set, variant.as_deref(), name, namespace).await,
         Command::Doctor {
             zfs_root,
+            no_zfs,
             oci_runtime,
             json,
         } => doctor::run(
             &legion_sys::Shell::new(),
-            zfs_root.as_deref(),
+            (!no_zfs).then_some(zfs_root).flatten().as_deref(),
             &oci_runtime,
             json,
         ),
@@ -2162,5 +2194,91 @@ mod tests {
         for bad in ["", "http://r.lan:5000", "r.lan:5000/v2", " "] {
             assert!(registry_host(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn no_zfs_cli_flags_and_builder_command() {
+        with_large_stack(|| {
+            // legion daemon --no-zfs
+            let parsed = Args::try_parse_from(["legion", "daemon", "--no-zfs"]).unwrap();
+            match parsed.command {
+                Command::Daemon {
+                    no_zfs, zfs_root, ..
+                } => {
+                    assert!(no_zfs);
+                    assert_eq!(zfs_root, None);
+                }
+                _ => panic!("expected Daemon"),
+            }
+
+            // legion doctor --no-zfs (and conflicts with --zfs-root)
+            let parsed = Args::try_parse_from(["legion", "doctor", "--no-zfs"]).unwrap();
+            match parsed.command {
+                Command::Doctor {
+                    no_zfs, zfs_root, ..
+                } => {
+                    assert!(no_zfs);
+                    assert_eq!(zfs_root, None);
+                }
+                _ => panic!("expected Doctor"),
+            }
+            assert!(
+                Args::try_parse_from(["legion", "doctor", "--no-zfs", "--zfs-root", "tank/legion"])
+                    .is_err()
+            );
+
+            // legion image load --no-zfs (and conflicts with --zfs-root / --node)
+            let parsed =
+                Args::try_parse_from(["legion", "image", "load", "app.tar", "--no-zfs"]).unwrap();
+            match parsed.command {
+                Command::Image {
+                    command:
+                        super::ImageCommand::Load {
+                            no_zfs,
+                            zfs_root,
+                            node,
+                            ..
+                        },
+                } => {
+                    assert!(no_zfs);
+                    assert_eq!(zfs_root, None);
+                    assert_eq!(node, None);
+                }
+                _ => panic!("expected Image Load"),
+            }
+            assert!(Args::try_parse_from(["legion", "image", "load", "app.tar"]).is_err());
+            assert!(
+                Args::try_parse_from([
+                    "legion",
+                    "image",
+                    "load",
+                    "app.tar",
+                    "--no-zfs",
+                    "--zfs-root",
+                    "tank/legion",
+                ])
+                .is_err()
+            );
+            assert!(
+                Args::try_parse_from([
+                    "legion", "image", "load", "app.tar", "--no-zfs", "--node", "n1",
+                ])
+                .is_err()
+            );
+
+            // Default builder inherits --no-zfs unless overridden.
+            let cmd = super::builder_command(None, vec![], true);
+            assert!(cmd.iter().any(|a| a == "--no-zfs"), "{cmd:?}");
+
+            let explicit_zfs =
+                super::builder_command(None, vec!["--zfs-root".into(), "tank/b".into()], true);
+            assert!(
+                !explicit_zfs.iter().any(|a| a == "--no-zfs"),
+                "{explicit_zfs:?}"
+            );
+
+            let custom = super::builder_command(Some("/usr/local/bin/custom".into()), vec![], true);
+            assert_eq!(custom, vec!["/usr/local/bin/custom"]);
+        });
     }
 }

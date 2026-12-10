@@ -163,7 +163,12 @@ pub(super) fn migrations(
             n.status.state == NodeState::Ready
                 && n.spec.availability == Availability::Active
                 && n.status.host_blocked(&n.spec).is_none()
+                && !n.status.platform.no_zfs
         })
+    };
+    let can_send = |v: &Volume| {
+        !v.status.dataset.starts_with('/')
+            && !node(&v.status.node).is_some_and(|n| n.status.platform.no_zfs)
     };
     // A node a stateful service's tasks must leave: draining, or with a
     // taint that evicts them.
@@ -179,8 +184,9 @@ pub(super) fn migrations(
     };
     // A node a stateful service's ordinal may live on: one its tasks may
     // run on, by the node alone (where its other data is aside).
-    let holds =
-        |s: &Service, to: &str| node(to).is_some_and(|n| eligible(n, s, volumes, &[]).is_ok());
+    let holds = |s: &Service, to: &str| {
+        node(to).is_some_and(|n| !n.status.platform.no_zfs && eligible(n, s, volumes, &[]).is_ok())
+    };
     // A node a Volume may go to: ready and active, and for a stateful
     // service's, one its tasks may run on. Data moved where its task cannot
     // follow would only stop it, or leave again.
@@ -195,13 +201,14 @@ pub(super) fn migrations(
         Some(n) if n.status.state == NodeState::Suspect => {
             let mut n = n.clone();
             n.status.state = NodeState::Ready;
-            match stateful(v) {
-                Some(s) => eligible(&n, s, volumes, &[]).is_ok(),
-                None => {
-                    n.spec.availability == Availability::Active
-                        && n.status.host_blocked(&n.spec).is_none()
+            !n.status.platform.no_zfs
+                && match stateful(v) {
+                    Some(s) => eligible(&n, s, volumes, &[]).is_ok(),
+                    None => {
+                        n.spec.availability == Availability::Active
+                            && n.status.host_blocked(&n.spec).is_none()
+                    }
                 }
-            }
         }
         _ => usable_for(v, to),
     };
@@ -302,6 +309,7 @@ pub(super) fn migrations(
         if let Some(to) = requested(v)
             && v.status.migration.is_none()
             && !promoted.contains(key)
+            && can_send(v)
             && usable_for(v, to)
         {
             let m = Migration {
@@ -363,6 +371,7 @@ pub(super) fn migrations(
                 .filter(|v| {
                     v.status.migration.is_none()
                         && !v.status.node.is_empty()
+                        && can_send(v)
                         && leaves(s, &v.status.node)
                 })
                 .collect();
@@ -444,6 +453,7 @@ fn target<'a>(
         .iter()
         .filter(|n| {
             n.name() != from
+                && !n.status.platform.no_zfs
                 && eligible(n, s, volumes, &mounts).is_ok()
                 && s.spec
                     .placement

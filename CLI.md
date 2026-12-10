@@ -33,7 +33,7 @@ Run the node daemon (manager and worker agent on Linux). Key flags:
 - `--data-dir <DIR>` (default `/var/lib/legion`), `--run-dir <DIR>` (default `/run/legion`)
 - `--listen <ADDR>` (default `0.0.0.0:7470`), `--advertise <ADDR>`
 - `--no-agent` (manager only), `--witness` (quorum-only manager), `--node-name <NAME>`
-- `--zfs-root <DATASET>`, `--oci-runtime <PATH>` (default `crun`, env `LEGION_OCI_RUNTIME`; `runc` is also compatible), `--infra-image <IMAGE>`
+- `--zfs-root <DATASET>` or `--no-zfs` (env `LEGION_NO_ZFS`; stores images, container rootfs, and Volumes in plain directories under `--data-dir` without OpenZFS), `--oci-runtime <PATH>` (default `crun`, env `LEGION_OCI_RUNTIME`; `runc` is also compatible), `--infra-image <IMAGE>`
 - `--manager <HOST:PORT>` (repeatable), `--insecure-registry <HOST[:PORT]>` (repeatable)
 - `--metrics-listen <ADDR>`, `--console-listen <ADDR>`, `--console-cert <PEM>`, `--console-key <PEM>`
 - `--registry-listen <ADDR>`, `--registry-advertise <HOST:PORT>`, `--registry-dir <DIR>`, `--registry-s3-target <TARGET>`, `--registry-gc-interval <DUR>`
@@ -57,8 +57,8 @@ Join an existing cluster before starting the daemon (`--data-dir`, `--advertise`
 ### `legion status`
 Show the reached manager's view of the cluster (managers, Raft leader, nodes).
 
-### `legion doctor [--zfs-root <DATASET>] [--oci-runtime <PATH>] [--json]`
-Check whether this Linux host satisfies Legion's prerequisites without changing anything (`crun`/`runc`, unified cgroups v2, `nftables`, `iproute2`, WireGuard, IP forwarding, and OpenZFS when `--zfs-root` is given). Exits nonzero if a required check fails or cannot be read. Legion manages its own isolated `table inet legion` nftables table automatically and does not edit host firewall configuration files.
+### `legion doctor [--zfs-root <DATASET> | --no-zfs] [--oci-runtime <PATH>] [--json]`
+Check whether this Linux host satisfies Legion's prerequisites without changing anything (`crun`/`runc`, unified cgroups v2, `nftables`, `iproute2`, WireGuard, IP forwarding, and OpenZFS when `--zfs-root` is given; `--no-zfs` skips the OpenZFS check). Exits nonzero if a required check fails or cannot be read. Legion manages its own isolated `table inet legion` nftables table automatically and does not edit host firewall configuration files.
 
 ### `legion ha [-n <NS>] [--json]`
 Report single points of failure across the cluster or namespace (too few managers, single-node workloads, un-replicated Volumes) and exit nonzero if any risk is found.
@@ -245,7 +245,7 @@ unless `--keep` or a step failed.
 
 ## Cluster Image Commands (`legion image`)
 
-- `legion image load <FILE> [--name <NAME>] [--zfs-root <DATASET> [--data-dir <DIR>] | --node <NODE>]`
+- `legion image load <FILE> [--name <NAME>] [--zfs-root <DATASET> [--data-dir <DIR>] | --no-zfs [--data-dir <DIR>] | --node <NODE>]`
 - `legion image ls [--node <NODE>] [-o <table|yaml|json>]`
 - `legion image pull <REF> [--node <NODE>] [-n <NS> --secret <SECRET>]`
 - `legion image push <REF> <TARGET> --node <NODE> [-n <NS> --secret <SECRET>]`

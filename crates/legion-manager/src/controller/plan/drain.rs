@@ -92,7 +92,14 @@ fn status(
                 },
                 m.message.clone(),
             ),
-            None if moved.contains(key) => ("waiting", String::new()),
+            None if moved.contains(key) => {
+                let msg = if n.status.platform.no_zfs || v.status.dataset.starts_with('/') {
+                    "host directory volume cannot be moved without ZFS".to_owned()
+                } else {
+                    String::new()
+                };
+                ("waiting", msg)
+            }
             None => continue,
         };
         remaining.push(DrainItem {

@@ -83,8 +83,13 @@ pub struct AgentConfig {
     /// deleted; without it, output goes with the pod. The agent owns it.
     pub logs_dir: Option<PathBuf>,
     /// The ZFS dataset under which volumes are created (`<pool>/legion`);
-    /// without one, tasks using ZFS volumes are rejected.
+    /// without one (and without `local_volumes_dir`), tasks using ZFS volumes
+    /// are rejected.
     pub zfs_root: Option<String>,
+    /// Persistent host directory under which local volumes live when running
+    /// without ZFS (`--no-zfs`), as `<dir>/<namespace>/<name>`. Ignored when
+    /// `zfs_root` is set.
+    pub local_volumes_dir: Option<PathBuf>,
     /// Where the node mounts volumes for all its tasks (iSCSI LUNs); beside
     /// `files_dir` by default.
     pub volumes_dir: PathBuf,
@@ -171,6 +176,7 @@ impl AgentConfig {
             files_dir,
             logs_dir: None,
             zfs_root: None,
+            local_volumes_dir: None,
             plugin_dir: PathBuf::from(DEFAULT_PLUGIN_DIR),
             replication_dir: PathBuf::from(legion_api::replication::PLUGIN_DIR),
             iscsi: exports::IscsiConfig {
@@ -227,6 +233,7 @@ impl<R: Runtime, C: Control> Agent<R, C> {
                 files_dir: config.files_dir,
                 logs_dir: config.logs_dir,
                 zfs_root: config.zfs_root,
+                local_volumes_dir: config.local_volumes_dir,
                 volumes_dir: config.volumes_dir,
                 plugin_dir: config.plugin_dir,
                 replication_dir: config.replication_dir,
@@ -281,6 +288,7 @@ impl<R: Runtime, C: Control> Agent<R, C> {
             );
         }
         status.platform.no_limits = ctx.no_limits;
+        status.platform.no_zfs = ctx.zfs_root.is_none();
         ctx.platform = status.platform.clone();
         if status.protocol.is_unset() {
             status.protocol = legion_api::protocol::Protocol::current();

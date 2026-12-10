@@ -6916,3 +6916,111 @@ fn dry_run_drain_flags_unschedulable_replicas_under_max_replicas_per_node() {
         report.findings
     );
 }
+
+#[test]
+fn no_zfs_nodes_run_plain_volumes_and_skip_zfs_only_workloads() {
+    let mut w = World::new();
+    w.node("n1", &[]);
+    w.node("n2", &[]);
+    w.node_mut("n2").status.platform.no_zfs = true;
+
+    // Plain volume (no snapshots/replica/backup/block) schedules onto n2 too.
+    w.volume_of("plain", serde_json::json!({ "size": "10G" }), "");
+    w.service(
+        "app",
+        "replicas: 1\nplacement: { constraints: [\"node.name == n2\"] }\npod: { volumes: [{ name: data, volume: { name: plain } }], containers: [{ name: a, image: \"a:1\", volumeMounts: [{ name: data, path: /data }] }] }",
+    );
+
+    // Volume with snapshots avoids the --no-zfs node and lands on n1.
+    w.volume_of(
+        "snapped",
+        serde_json::json!({ "snapshots": [{ "every": "1h", "keep": 6 }] }),
+        "",
+    );
+    w.service(
+        "snapped-svc",
+        "replicas: 1\npod: { volumes: [{ name: data, volume: { name: snapped } }], containers: [{ name: a, image: \"a:1\", volumeMounts: [{ name: data, path: /data }] }] }",
+    );
+
+    // Stateful service with update.snapshot avoids the --no-zfs node.
+    w.service(
+        "stateful-snap",
+        "mode: stateful\nreplicas: 1\nupdate: { snapshot: true }\npod: { volumes: [{ name: data, claim: { size: 1G } }], containers: [{ name: a, image: \"a:1\", volumeMounts: [{ name: data, path: /data }] }] }",
+    );
+
+    w.settle();
+    assert_eq!(w.placed("app"), ["n2"]);
+    assert_eq!(w.placed("snapped-svc"), ["n1"]);
+    assert_eq!(w.placed("stateful-snap"), ["n1"]);
+
+    // If only the --no-zfs node is active, a ZFS-only service waits with a clear reason.
+    w.availability("n1", Availability::Pause);
+    w.service(
+        "replicated-vol",
+        "mode: stateful\nreplicas: 1\npod: { volumes: [{ name: data, claim: { replica: {} } }], containers: [{ name: a, image: \"a:1\", volumeMounts: [{ name: data, path: /data }] }] }",
+    );
+    w.settle();
+    assert!(w.placed("replicated-vol").is_empty());
+    assert_eq!(
+        waiting(&w, "replicated-vol"),
+        ["no node can run it: 1 not active, 1 requires ZFS (node runs with --no-zfs)"]
+    );
+}
+
+#[test]
+fn migrations_never_target_or_send_from_no_zfs_nodes() {
+    let mut w = World::new();
+    w.node("n1", &[]);
+    w.node("n2", &[]);
+    w.node_mut("n2").status.platform.no_zfs = true;
+
+    // A ZFS volume on n1 must not migrate onto n2 (--no-zfs) when n1 drains.
+    w.service(
+        "db",
+        "mode: stateful\nreplicas: 1\npod: { volumes: [{ name: data, claim: { size: 1G } }], containers: [{ name: a, image: \"a:1\", volumeMounts: [{ name: data, path: /data }] }] }",
+    );
+    w.settle();
+    let home = w.placed("db")[0].clone();
+    if home == "n2" {
+        // Force it onto n1 first for the drain-from-ZFS check.
+        w.availability("n2", Availability::Pause);
+        w.settle();
+    }
+    w.availability("n2", Availability::Active);
+    let vol_key = ("shop".to_owned(), "data-db-0".to_owned());
+    {
+        let v = w.volumes.get_mut(&vol_key).unwrap();
+        v.status.node = "n1".into();
+        v.status.dataset = "tank/legion/volumes/shop/data-db-0".into();
+        v.object.status = serde_json::to_value(&v.status).unwrap();
+    }
+    w.availability("n1", Availability::Drain);
+    w.settle();
+    assert!(
+        w.volumes[&vol_key].status.migration.is_none(),
+        "must not start ZFS migration onto --no-zfs node n2"
+    );
+
+    // Conversely, a host-directory volume on n2 (--no-zfs) must not start a ZFS migration when n2 drains.
+    w.availability("n1", Availability::Active);
+    {
+        let v = w.volumes.get_mut(&vol_key).unwrap();
+        v.status.node = "n2".into();
+        v.status.dataset = "/var/lib/legion/volumes/shop/data-db-0".into();
+        v.object.status = serde_json::to_value(&v.status).unwrap();
+    }
+    w.availability("n2", Availability::Drain);
+    w.settle();
+    assert!(
+        w.volumes[&vol_key].status.migration.is_none(),
+        "must not start ZFS migration from --no-zfs node n2"
+    );
+    let drain = w.node_mut("n2").status.drain.clone().unwrap();
+    assert!(
+        drain
+            .remaining
+            .iter()
+            .any(|i| i.kind == "Volume" && i.message.contains("cannot be moved without ZFS")),
+        "expected drain message explaining host directory volume cannot move: {drain:?}"
+    );
+}

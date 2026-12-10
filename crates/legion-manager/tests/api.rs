@@ -7974,3 +7974,161 @@ async fn a_namespace_goes_empty_or_with_what_is_in_it() {
     }
     m.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_zfs_host_path_claim_binds_plain_volumes_and_skips_zfs_only() {
+    use legion_api::dispatch::VolumeClaim;
+
+    let m = Running::start_steady().await;
+    m.cluster().await.init(InitRequest {}).await.unwrap();
+    let mut d = DispatcherClient::new(m.channel(None).await.unwrap());
+    let mut objects = m.objects().await;
+
+    for node in ["n1", "n2"] {
+        let d = d.clone();
+        eventually(move || {
+            let mut d = d.clone();
+            async move {
+                d.register(RegisterRequest {
+                    node: node.into(),
+                    status_json: br#"{"state":"ready","platform":{"os":"linux","arch":"amd64","noZfs":true}}"#.to_vec(),
+                    ..Default::default()
+                })
+                .await
+            }
+        })
+        .await;
+    }
+
+    for (vol_name, spec) in [
+        ("plain", serde_json::json!({ "size": "10G" })),
+        (
+            "snapped",
+            serde_json::json!({ "snapshots": [{ "every": "1h", "keep": 6 }] }),
+        ),
+    ] {
+        objects
+            .apply(object("Volume", "default", vol_name, spec))
+            .await
+            .unwrap();
+    }
+
+    // Create tasks on n1 and n2 using both volumes so both nodes are permitted to claim them.
+    for node in ["n1", "n2"] {
+        let mut task = legion_api::Object::new(
+            legion_api::Kind::Task,
+            "default",
+            &format!("t-{node}"),
+            serde_json::json!({
+                "service": "app",
+                "serviceUid": "0000000000000000",
+                "serviceGeneration": 1,
+                "node": node,
+                "pod": {
+                    "volumes": [
+                        { "name": "a", "volume": { "name": "plain" } },
+                        { "name": "b", "volume": { "name": "snapped" } }
+                    ],
+                    "containers": [{
+                        "name": "app",
+                        "image": "app:1",
+                        "volumeMounts": [
+                            { "name": "a", "path": "/a" },
+                            { "name": "b", "path": "/b" }
+                        ]
+                    }]
+                }
+            }),
+        );
+        task.status = serde_json::json!({ "state": "preparing" });
+        m.store
+            .raft
+            .client_write(legion_store::Command::Put {
+                object: task,
+                precondition: legion_store::Precondition::None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Plain volume claimed with a --no-zfs host path binds to n1 and blocks n2.
+    let r1 = d
+        .claim_volume(ClaimVolumeRequest {
+            node: "n1".into(),
+            namespace: "default".into(),
+            name: "plain".into(),
+            dataset: "/var/lib/legion/volumes/default/plain".into(),
+            release: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let c1: VolumeClaim = serde_json::from_slice(&r1.claim_json).unwrap();
+    assert!(matches!(c1, VolumeClaim::Claimed(_)), "{c1:?}");
+
+    let r2 = d
+        .claim_volume(ClaimVolumeRequest {
+            node: "n2".into(),
+            namespace: "default".into(),
+            name: "plain".into(),
+            dataset: "/var/lib/legion/volumes/default/plain".into(),
+            release: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let c2: VolumeClaim = serde_json::from_slice(&r2.claim_json).unwrap();
+    assert!(
+        matches!(c2, VolumeClaim::Elsewhere(ref who) if who == "n1"),
+        "{c2:?}"
+    );
+
+    let plain_obj = m
+        .store
+        .get(&legion_api::ObjectKey::new(
+            legion_api::Kind::Volume,
+            "default",
+            "plain",
+        ))
+        .unwrap()
+        .unwrap();
+    let plain_status: legion_api::volume::VolumeStatus =
+        serde_json::from_value(plain_obj.status).unwrap();
+    assert_eq!(plain_status.node, "n1");
+    assert_eq!(
+        plain_status.dataset,
+        "/var/lib/legion/volumes/default/plain"
+    );
+
+    // ZFS-only volume (snapshots) claimed with a --no-zfs host path stays unbound!
+    let rs = d
+        .claim_volume(ClaimVolumeRequest {
+            node: "n1".into(),
+            namespace: "default".into(),
+            name: "snapped".into(),
+            dataset: "/var/lib/legion/volumes/default/snapped".into(),
+            release: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let cs: VolumeClaim = serde_json::from_slice(&rs.claim_json).unwrap();
+    assert!(matches!(cs, VolumeClaim::Claimed(_)), "{cs:?}");
+    let snapped_obj = m
+        .store
+        .get(&legion_api::ObjectKey::new(
+            legion_api::Kind::Volume,
+            "default",
+            "snapped",
+        ))
+        .unwrap()
+        .unwrap();
+    let snapped_status: legion_api::volume::VolumeStatus =
+        serde_json::from_value(snapped_obj.status).unwrap_or_default();
+    assert!(
+        snapped_status.node.is_empty(),
+        "ZFS-only volume must not bind to a --no-zfs host path: {snapped_status:?}"
+    );
+
+    m.stop().await;
+}

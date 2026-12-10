@@ -64,6 +64,7 @@ pub(crate) struct Ctx<R, C> {
     pub files_dir: std::path::PathBuf,
     pub logs_dir: Option<std::path::PathBuf>,
     pub zfs_root: Option<String>,
+    pub local_volumes_dir: Option<std::path::PathBuf>,
     /// What the node mounts once for all its tasks (iSCSI volumes).
     pub volumes_dir: std::path::PathBuf,
     /// Volume plugins, by name.
@@ -97,6 +98,7 @@ impl<R, C> Ctx<R, C> {
         volumes::Places {
             node: &self.node,
             zfs_root: self.zfs_root.as_deref(),
+            local_volumes_dir: self.local_volumes_dir.as_deref(),
             files_dir: &self.files_dir,
             volumes_dir: &self.volumes_dir,
             plugin_dir: &self.plugin_dir,
@@ -116,6 +118,7 @@ impl<R, C> Clone for Ctx<R, C> {
             files_dir: self.files_dir.clone(),
             logs_dir: self.logs_dir.clone(),
             zfs_root: self.zfs_root.clone(),
+            local_volumes_dir: self.local_volumes_dir.clone(),
             volumes_dir: self.volumes_dir.clone(),
             plugin_dir: self.plugin_dir.clone(),
             replication_dir: self.replication_dir.clone(),

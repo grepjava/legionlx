@@ -746,10 +746,15 @@ impl DispatcherService {
                     spec.provider().unwrap_or_default()
                 )));
             };
-            // A node without ZFS names no dataset, and must not hold one;
-            // it refuses the volume itself.
+            // A node without ZFS names no dataset (empty) or a host directory
+            // path (`/...`, under `--no-zfs`). An empty name never binds a
+            // local volume; a host directory path binds only volumes that do
+            // not require ZFS-only features (snapshots, replicas, backups,
+            // block zvols), leaving ZFS-only volumes unbound for the agent to
+            // reject cleanly.
             if spec.access() == Access::Shared
-                || (spec.access() == Access::Local && dataset.is_empty())
+                || (spec.access() == Access::Local
+                    && (dataset.is_empty() || (dataset.starts_with('/') && spec.requires_zfs())))
             {
                 return Ok(VolumeClaim::Claimed(Box::new(spec)));
             }

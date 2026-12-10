@@ -622,6 +622,31 @@ impl VolumeSpec {
         Some(spec)
     }
 
+    /// Whether this volume requires a ZFS dataset on the hosting node
+    /// (`volumeMode: block`, `replica`, `snapshots`, or `backup`) and
+    /// therefore cannot be backed by a plain host directory under `--no-zfs`.
+    pub fn requires_zfs(&self) -> bool {
+        self.zfs_requirement().is_some()
+    }
+
+    /// The first ZFS-only feature enabled on this volume, if any.
+    pub fn zfs_requirement(&self) -> Option<&'static str> {
+        if self.driver != VolumeDriver::Zfs {
+            return None;
+        }
+        if self.volume_mode.is_block() {
+            Some("volumeMode: block")
+        } else if self.replica.is_some() {
+            Some("replica")
+        } else if !self.snapshots.is_empty() {
+            Some("snapshots")
+        } else if self.backup.is_some() {
+            Some("backup")
+        } else {
+            None
+        }
+    }
+
     pub fn access(&self) -> Access {
         match self.driver {
             VolumeDriver::Zfs => Access::Local,
@@ -1318,5 +1343,31 @@ nfs: { node: n1 }",
             let e = admit(yaml).unwrap_err();
             assert!(e.contains(why), "{yaml}: {e}");
         }
+    }
+
+    #[test]
+    fn requires_zfs_identifies_zfs_only_features() {
+        let plain = admit("size: 10Gi").unwrap();
+        assert!(!plain.requires_zfs());
+        assert_eq!(plain.zfs_requirement(), None);
+
+        let block = admit("volumeMode: block\nsize: 1Gi").unwrap();
+        assert!(block.requires_zfs());
+        assert_eq!(block.zfs_requirement(), Some("volumeMode: block"));
+
+        let replica = admit("replica:\n  everySeconds: 60").unwrap();
+        assert!(replica.requires_zfs());
+        assert_eq!(replica.zfs_requirement(), Some("replica"));
+
+        let snaps = admit("snapshots:\n  - every: 1h\n    keep: 24").unwrap();
+        assert!(snaps.requires_zfs());
+        assert_eq!(snaps.zfs_requirement(), Some("snapshots"));
+
+        let backup = admit("backup:\n  target: offsite\n  every: 1h\n  keep: 7").unwrap();
+        assert!(backup.requires_zfs());
+        assert_eq!(backup.zfs_requirement(), Some("backup"));
+
+        let nfs = admit("driver: nfs\nnfs:\n  server: 10.0.0.1\n  path: /srv/data").unwrap();
+        assert!(!nfs.requires_zfs());
     }
 }

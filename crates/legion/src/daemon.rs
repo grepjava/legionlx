@@ -23,6 +23,8 @@ pub struct Options {
     pub node_name: Option<String>,
     pub infra_image: Option<String>,
     pub zfs_root: Option<String>,
+    /// Use plain host directory storage under `data_dir` instead of ZFS.
+    pub no_zfs: bool,
     pub oci_runtime: PathBuf,
     /// Workers: managers to call instead of those recorded at join.
     pub managers: Vec<String>,
@@ -73,6 +75,9 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         // Colours only on a terminal, not in log files.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+    if opts.no_zfs && opts.zfs_root.is_some() {
+        bail!("--no-zfs and --zfs-root cannot be used together");
+    }
     let hostname = hostname()?;
     private_dir(&opts.data_dir)?;
     let mut pki = crate::pki::Pki::new(&opts.data_dir);
@@ -674,6 +679,13 @@ async fn start_agent(
         config.infra_image = image.clone();
     }
     config.zfs_root = opts.zfs_root.clone();
+    if opts.no_zfs {
+        config.local_volumes_dir = Some(opts.data_dir.join("volumes"));
+        tracing::info!(
+            data_dir = %opts.data_dir.display(),
+            "running without ZFS (--no-zfs): images, containers, and local volumes use host directories"
+        );
+    }
     if let Some(dir) = &opts.volume_plugins {
         config.plugin_dir = dir.clone();
     }
@@ -751,7 +763,7 @@ async fn start_agent(
 fn image_store(
     sys: Arc<dyn legion_sys::Sys>,
     data_dir: &Path,
-    zfs_root: &str,
+    zfs_root: Option<&str>,
     insecure_registries: &[String],
     cluster_registry: Option<legion_image::ClusterRegistryHandle>,
 ) -> anyhow::Result<legion_image::Store> {
@@ -762,12 +774,15 @@ fn image_store(
     if let Some(handle) = cluster_registry {
         client = client.with_cluster_registry(handle);
     }
-    legion_image::Store::open(
-        sys,
-        &format!("{zfs_root}/images"),
-        &data_dir.join("images"),
-        client,
-    )
+    match zfs_root {
+        Some(zfs_root) => legion_image::Store::open(
+            sys,
+            &format!("{zfs_root}/images"),
+            &data_dir.join("images"),
+            client,
+        ),
+        None => legion_image::Store::open_directory(sys, &data_dir.join("images"), client),
+    }
     .map_err(|e| anyhow::anyhow!("opening the image store: {e}"))
 }
 
@@ -776,7 +791,7 @@ pub async fn load_image(
     file: &Path,
     name: Option<&str>,
     data_dir: &Path,
-    zfs_root: &str,
+    zfs_root: Option<&str>,
 ) -> anyhow::Result<()> {
     // Loading reaches no registry.
     let store = image_store(
@@ -800,9 +815,15 @@ fn crun_runtime(
     sys: &Arc<dyn legion_sys::Sys>,
     cluster_registry: Option<legion_image::ClusterRegistryHandle>,
 ) -> anyhow::Result<legion_crun::CrunRuntime> {
-    let Some(zfs) = opts.zfs_root.as_deref() else {
-        bail!("the agent keeps images and containers in ZFS: pass --zfs-root");
-    };
+    if opts.no_zfs && opts.zfs_root.is_some() {
+        bail!("--no-zfs and --zfs-root cannot be used together");
+    }
+    if !opts.no_zfs && opts.zfs_root.is_none() {
+        bail!(
+            "the agent keeps images and containers in ZFS: pass --zfs-root <DATASET>, or pass --no-zfs to use plain host directories"
+        );
+    }
+    let zfs = opts.zfs_root.as_deref();
     let images = image_store(
         sys.clone(),
         &opts.data_dir,
@@ -816,7 +837,7 @@ fn crun_runtime(
         Arc::new(images),
         legion_crun::Config {
             state_dir: opts.data_dir.join("containers"),
-            dataset: Some(format!("{zfs}/containers")),
+            dataset: zfs.map(|zfs| format!("{zfs}/containers")),
             shim: vec![exe.into(), crate::CRUN_SHIM.into()],
             oci_runtime: opts.oci_runtime.clone(),
             prune_images: true,
@@ -900,6 +921,7 @@ fn status(hostname: String, advertise: &str) -> NodeStatus {
             // Legacy FreeBSD Linuxulator compatibility flag; always false on Linux.
             linux: false,
             no_limits: false,
+            no_zfs: false,
         },
         allocatable: Capacity {
             cpu: Cpu(std::thread::available_parallelism().map_or(1, |n| n.get()) as u64 * 1000),

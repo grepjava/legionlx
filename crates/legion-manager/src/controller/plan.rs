@@ -1976,6 +1976,7 @@ fn kept_global(
         && n.spec.availability != Availability::Drain
         && !n.repels(s, TaintEffect::NoExecute)
         && !(n.status.platform.no_limits && s.spec.pod.limited())
+        && !(n.status.platform.no_zfs && needs_zfs(s, volumes, &shared_volumes(s)))
         && constraints_hold(s, n)
         && shared_volumes(s)
             .iter()
@@ -1984,6 +1985,29 @@ fn kept_global(
         && !list
             .iter()
             .any(|t| t.active() && migrate::leaving(t, volumes) && migrate::copied(t, volumes))
+}
+
+/// Whether `s` (mounting `mounts`) needs ZFS-only features (`update.snapshot`,
+/// `volumeMode: block`, `replica`, `snapshots`, or `backup`) and therefore
+/// cannot be placed on a `--no-zfs` node.
+fn needs_zfs(s: &Service, volumes: &Volumes, mounts: &[String]) -> bool {
+    if s.spec.mode == ServiceMode::Stateful && s.spec.update.snapshot {
+        return true;
+    }
+    if s.spec.pod.claims().any(|(_, c)| {
+        c.volume_mode.is_block()
+            || c.replica.is_some()
+            || !c.snapshots.is_empty()
+            || c.backup.is_some()
+    }) {
+        return true;
+    }
+    let namespace = &s.object.metadata.namespace;
+    mounts.iter().any(|v| {
+        volumes
+            .get(&(namespace.clone(), v.clone()))
+            .is_some_and(|v| v.spec.requires_zfs())
+    })
 }
 
 fn constraints_hold(s: &Service, n: &Node) -> bool {
@@ -2017,6 +2041,9 @@ fn eligible(
     }
     if n.status.platform.no_limits && s.spec.pod.limited() {
         return Err("no limits (cgroups v2)");
+    }
+    if n.status.platform.no_zfs && needs_zfs(s, volumes, mounts) {
+        return Err("requires ZFS (node runs with --no-zfs)");
     }
     if s.spec.replication.is_some() && !replication::reads(n) {
         return Err("its agent is too old to replicate a database (protocol 4)");

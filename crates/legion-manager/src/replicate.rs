@@ -300,7 +300,8 @@ fn candidates(store: &Store) -> Option<Vec<Candidate>> {
                 ready,
                 usable: ready
                     && spec.availability == Availability::Active
-                    && status.host_blocked(&spec).is_none(),
+                    && status.host_blocked(&spec).is_none()
+                    && !status.platform.no_zfs,
             }
         })
         .collect();

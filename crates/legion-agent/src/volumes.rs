@@ -81,6 +81,8 @@ pub(crate) type Sources = BTreeMap<String, Source>;
 pub(crate) struct Places<'a> {
     pub node: &'a str,
     pub zfs_root: Option<&'a str>,
+    /// Persistent host directory for local volumes when running with `--no-zfs`.
+    pub local_volumes_dir: Option<&'a Path>,
     /// Per-task directories (see [`files`]).
     pub files_dir: &'a Path,
     /// Holds what the node mounts once for all its tasks.
@@ -137,6 +139,11 @@ pub fn dataset(root: &str, namespace: &str, name: &str) -> String {
     format!("{root}/volumes/{namespace}/{name}")
 }
 
+/// The persistent host directory of a local volume in `--no-zfs` mode.
+pub fn local_dir(root: &Path, namespace: &str, name: &str) -> PathBuf {
+    root.join(namespace).join(name)
+}
+
 /// Where the node mounts an iSCSI volume for its tasks.
 fn node_mount(volumes_dir: &Path, namespace: &str, name: &str) -> PathBuf {
     volumes_dir.join("iscsi").join(namespace).join(name)
@@ -187,9 +194,23 @@ async fn volume<C: Control>(
 ) -> Result<Source, Error> {
     let namespace = a.key.namespace.as_str();
     let failed = |e: String| Error::Failed(format!("volume {name}: {e}"));
-    // Without a ZFS root no dataset is named, and a ZFS volume stays
-    // unbound.
-    let dataset = p.zfs_root.map(|root| dataset(root, namespace, name));
+    if p.zfs_root.is_none()
+        && p.local_volumes_dir.is_some()
+        && a.spec.snapshot.is_some()
+        && v.claim.is_some()
+    {
+        return Err(Error::Rejected(format!(
+            "volume {name}: update.snapshot requires ZFS, and this node runs with --no-zfs"
+        )));
+    }
+    // With ZFS, name the dataset; in `--no-zfs` mode, name the persistent host
+    // directory (`/...`) so the manager binds non-ZFS-only volumes to this
+    // node; otherwise name nothing so ZFS volumes stay unbound.
+    let dataset = match (p.zfs_root, p.local_volumes_dir) {
+        (Some(root), _) => Some(dataset(root, namespace, name)),
+        (None, Some(base)) => Some(path_str(&local_dir(base, namespace, name)).map_err(failed)?),
+        (None, None) => None,
+    };
     let guard = p.lock.lock().await;
     let spec = match control
         .claim_volume(namespace, name, p.node, dataset.as_deref().unwrap_or(""))
@@ -253,22 +274,44 @@ async fn ready(
         // Under the lock: two tasks here starting on one Volume would race
         // to create and mount it, and to drop a move's snapshots.
         VolumeDriver::Zfs => {
-            let dataset = dataset.ok_or_else(|| {
-                Error::Rejected(format!(
-                    "volume {name}: this node has no ZFS dataset for volumes"
-                ))
-            })?;
-            let step = a.spec.snapshot.clone().filter(|_| v.claim.is_some());
-            let result = crate::task::blocking(sys, move |sys| {
-                let path = zfs(sys, &dataset, &spec)?;
-                if let Some(step) = &step {
-                    snapshot(sys, &dataset, step)?;
+            if let Some(root) = p.zfs_root {
+                let dataset = dataset.unwrap_or_else(|| self::dataset(root, namespace, name));
+                let step = a.spec.snapshot.clone().filter(|_| v.claim.is_some());
+                let result = crate::task::blocking(sys, move |sys| {
+                    let path = zfs(sys, &dataset, &spec)?;
+                    if let Some(step) = &step {
+                        snapshot(sys, &dataset, step)?;
+                    }
+                    Ok(path)
+                })
+                .await;
+                drop(guard);
+                result.map(Source::Dir).map_err(failed)
+            } else if let Some(base) = p.local_volumes_dir {
+                if let Some(feat) = spec.zfs_requirement() {
+                    drop(guard);
+                    return Err(Error::Rejected(format!(
+                        "volume {name}: {feat} requires ZFS, and this node runs with --no-zfs"
+                    )));
                 }
-                Ok(path)
-            })
-            .await;
-            drop(guard);
-            result.map(Source::Dir).map_err(failed)
+                if a.spec.snapshot.is_some() && v.claim.is_some() {
+                    drop(guard);
+                    return Err(Error::Rejected(format!(
+                        "volume {name}: update.snapshot requires ZFS, and this node runs with --no-zfs"
+                    )));
+                }
+                let dir = local_dir(base, namespace, name);
+                let vol_name = name.to_owned();
+                let result =
+                    crate::task::blocking(sys, move |_| local_volume(&dir, &vol_name, &spec)).await;
+                drop(guard);
+                result.map(Source::Dir).map_err(failed)
+            } else {
+                drop(guard);
+                Err(Error::Rejected(format!(
+                    "volume {name}: this node has no ZFS dataset for volumes"
+                )))
+            }
         }
         VolumeDriver::Nfs => {
             drop(guard);
@@ -886,6 +929,25 @@ fn snapshot(sys: &dyn Sys, dataset: &str, step: &VolumeSnapshot) -> Result<(), S
     Ok(())
 }
 
+/// Creates (if needed) the persistent host directory for a local volume when
+/// the agent runs with `--no-zfs`. Directory quotas (`spec.size`) are not
+/// enforced on plain host filesystems.
+fn local_volume(dir: &Path, name: &str, spec: &VolumeSpec) -> Result<String, String> {
+    let path = path_str(dir)?;
+    if let Some(size) = spec.size
+        && !dir.exists()
+    {
+        tracing::debug!(
+            volume = %name,
+            path = %path,
+            size = %size,
+            "creating host directory volume (--no-zfs); size quota is not enforced"
+        );
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("creating {path}: {e}"))?;
+    Ok(path)
+}
+
 /// Mounts a tmpfs any container user may write to, unless already there.
 fn tmpfs(sys: &dyn Sys, dir: &Path, size: Option<u64>) -> Result<String, String> {
     let path = path_str(dir)?;
@@ -1060,5 +1122,269 @@ mod tests {
         assert!(info.is_volume);
         assert_eq!(info.volsize, Some(64 << 20));
         assert_eq!(zfs(&to, &ds, &spec).unwrap(), format!("/dev/zvol/{ds}"));
+    }
+
+    #[tokio::test]
+    async fn no_zfs_local_volumes_create_persistent_dirs_and_reject_zfs_only_features() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use legion_api::quantity::Bytes;
+        use legion_api::task::{TaskSpec, VolumeSnapshot};
+        use legion_api::volume::{Replica, SnapshotSchedule};
+        use legion_api::{Kind, ObjectKey};
+        use tokio::sync::{mpsc, watch};
+
+        struct FakeVolControl {
+            spec: Mutex<VolumeSpec>,
+            claimed: Mutex<Vec<(String, String, String, String)>>,
+        }
+
+        impl Control for FakeVolControl {
+            async fn register(
+                &self,
+                _: &str,
+                _: &legion_api::node::NodeStatus,
+            ) -> Result<crate::control::Registration, crate::control::ControlError> {
+                unreachable!()
+            }
+            fn assignments(&self, _: &str) -> watch::Receiver<crate::control::Assignments> {
+                unreachable!()
+            }
+            fn endpoints(&self) -> watch::Receiver<crate::control::Endpoints> {
+                unreachable!()
+            }
+            fn peers(&self) -> watch::Receiver<crate::control::Peers> {
+                unreachable!()
+            }
+            fn policies(&self) -> watch::Receiver<Option<crate::control::Policies>> {
+                unreachable!()
+            }
+            fn routes(&self) -> watch::Receiver<crate::control::Routes> {
+                unreachable!()
+            }
+            async fn report(
+                &self,
+                _: &ObjectKey,
+                _: &str,
+                _: &legion_api::task::TaskStatus,
+            ) -> Result<(), crate::control::ControlError> {
+                unreachable!()
+            }
+            async fn claim_volume(
+                &self,
+                namespace: &str,
+                name: &str,
+                node: &str,
+                dataset: &str,
+            ) -> Result<VolumeClaim, crate::control::ControlError> {
+                self.claimed.lock().unwrap().push((
+                    namespace.to_owned(),
+                    name.to_owned(),
+                    node.to_owned(),
+                    dataset.to_owned(),
+                ));
+                Ok(VolumeClaim::Claimed(Box::new(
+                    self.spec.lock().unwrap().clone(),
+                )))
+            }
+            async fn release_volume(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::control::ControlError> {
+                Ok(())
+            }
+            async fn data(
+                &self,
+                _: &str,
+                _: Kind,
+                _: &str,
+            ) -> Result<Option<Vec<u8>>, crate::control::ControlError> {
+                unreachable!()
+            }
+            async fn heartbeat(
+                &self,
+                _: &str,
+                _: Vec<(String, legion_api::dispatch::TaskUsage)>,
+                _: Vec<(std::net::Ipv4Addr, String)>,
+                _: Option<legion_api::dispatch::NodeTelemetry>,
+                _: Option<Vec<legion_api::node::HostLack>>,
+                _: Option<legion_api::node::HostReport>,
+                _: Vec<legion_api::replication::MemberReport>,
+                _: Option<Vec<legion_api::dispatch::ServiceIngressMetrics>>,
+                _: Option<Vec<legion_api::logsink::LogSinkReport>>,
+            ) -> Result<Duration, crate::control::ControlError> {
+                unreachable!()
+            }
+            fn sessions(&self, _: &str) -> mpsc::Receiver<crate::control::Offer> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let files_dir = tmp.path().join("tasks");
+        let volumes_dir = tmp.path().join("run-volumes");
+        let local_vols = tmp.path().join("volumes");
+        let plugin_dir = tmp.path().join("plugins");
+        let lock = tokio::sync::Mutex::new(());
+        let sys: Arc<dyn Sys> = Arc::new(legion_sys::FakeSys::new());
+
+        let places = Places {
+            node: "n1",
+            zfs_root: None,
+            local_volumes_dir: Some(&local_vols),
+            files_dir: &files_dir,
+            volumes_dir: &volumes_dir,
+            plugin_dir: &plugin_dir,
+            lock: &lock,
+        };
+
+        let assignment = |snapshot: Option<VolumeSnapshot>, claim: bool| {
+            let vol = if claim {
+                serde_json::json!({ "name": "data", "claim": {} })
+            } else {
+                serde_json::json!({ "name": "data", "volume": { "name": "pgdata" } })
+            };
+            let mut spec: TaskSpec = serde_json::from_value(serde_json::json!({
+                "service": "db",
+                "serviceUid": "svc-1",
+                "serviceGeneration": 1,
+                "slot": 0,
+                "stateful": claim,
+                "node": "n1",
+                "pod": {
+                    "volumes": [vol],
+                    "containers": [{
+                        "name": "db",
+                        "image": "pg:16",
+                        "volumeMounts": [{
+                            "name": "data",
+                            "path": "/var/lib/postgresql/data"
+                        }]
+                    }]
+                }
+            }))
+            .unwrap();
+            spec.snapshot = snapshot;
+            Assignment {
+                key: ObjectKey::new(Kind::Task, "shop", "db-0-1"),
+                uid: "uid-1".into(),
+                spec,
+                status: Default::default(),
+                labels: BTreeMap::new(),
+            }
+        };
+
+        // Plain volume with size succeeds, claims with its host path, and creates a persistent dir.
+        let control = FakeVolControl {
+            spec: Mutex::new(VolumeSpec {
+                size: Some(Bytes(10 << 30)),
+                ..Default::default()
+            }),
+            claimed: Mutex::new(Vec::new()),
+        };
+        let sources = prepare(&control, &sys, &places, &assignment(None, false))
+            .await
+            .ok()
+            .expect("plain local volume prepares");
+        let expected_path = local_vols.join("shop").join("pgdata");
+        assert!(expected_path.is_dir());
+        assert_eq!(
+            sources.get("data"),
+            Some(&Source::Dir(expected_path.to_str().unwrap().to_owned()))
+        );
+        {
+            let claimed = control.claimed.lock().unwrap();
+            assert_eq!(claimed.len(), 1);
+            assert_eq!(claimed[0].3, expected_path.to_str().unwrap());
+        }
+
+        // Data written to the directory persists across re-prepares.
+        std::fs::write(expected_path.join("PG_VERSION"), "16").unwrap();
+        prepare(&control, &sys, &places, &assignment(None, false))
+            .await
+            .ok()
+            .expect("re-prepare preserves directory");
+        assert_eq!(
+            std::fs::read_to_string(expected_path.join("PG_VERSION")).unwrap(),
+            "16"
+        );
+
+        // ZFS-only features are cleanly rejected on --no-zfs nodes.
+        for (bad_spec, expected_msg) in [
+            (
+                VolumeSpec {
+                    replica: Some(Replica::default()),
+                    ..Default::default()
+                },
+                "replica requires ZFS",
+            ),
+            (
+                VolumeSpec {
+                    snapshots: vec![SnapshotSchedule {
+                        every: legion_api::quantity::Duration::from_secs(3600),
+                        keep: 6,
+                    }],
+                    ..Default::default()
+                },
+                "snapshots requires ZFS",
+            ),
+            (
+                VolumeSpec {
+                    backup: Some(legion_api::backup::BackupSchedule {
+                        target: "offsite".into(),
+                        every: legion_api::quantity::Duration::from_secs(3600),
+                        keep: 7,
+                    }),
+                    ..Default::default()
+                },
+                "backup requires ZFS",
+            ),
+        ] {
+            *control.spec.lock().unwrap() = bad_spec;
+            let err = prepare(&control, &sys, &places, &assignment(None, false)).await;
+            match err {
+                Err(Error::Rejected(msg)) => assert!(msg.contains(expected_msg), "{msg}"),
+                Err(Error::Failed(msg)) => panic!("expected Rejected, got Failed: {msg}"),
+                Ok(_) => panic!("expected rejection for {expected_msg}"),
+            }
+        }
+
+        // update.snapshot on a stateful claim is rejected before claiming.
+        *control.spec.lock().unwrap() = VolumeSpec::default();
+        let before = control.claimed.lock().unwrap().len();
+        let snap = VolumeSnapshot {
+            name: "legion-update-1".into(),
+            restore: false,
+        };
+        match prepare(&control, &sys, &places, &assignment(Some(snap), true)).await {
+            Err(Error::Rejected(msg)) => {
+                assert!(msg.contains("update.snapshot requires ZFS"), "{msg}")
+            }
+            Err(Error::Failed(msg)) => panic!("expected Rejected, got Failed: {msg}"),
+            Ok(_) => panic!("expected rejection for update.snapshot"),
+        }
+        assert_eq!(
+            control.claimed.lock().unwrap().len(),
+            before,
+            "update.snapshot must reject before claiming"
+        );
+
+        // Without zfs_root OR local_volumes_dir, ZFS volumes are still rejected as before.
+        let neither = Places {
+            local_volumes_dir: None,
+            ..places
+        };
+        match prepare(&control, &sys, &neither, &assignment(None, false)).await {
+            Err(Error::Rejected(msg)) => {
+                assert!(msg.contains("no ZFS dataset for volumes"), "{msg}")
+            }
+            Err(Error::Failed(msg)) => panic!("expected Rejected, got Failed: {msg}"),
+            Ok(_) => {
+                panic!("expected rejection when neither zfs_root nor local_volumes_dir is set")
+            }
+        }
     }
 }

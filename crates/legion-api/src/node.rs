@@ -482,6 +482,12 @@ pub struct Platform {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub no_limits: bool,
+    /// Whether the node runs without ZFS (`--no-zfs`), storing images,
+    /// container rootfs trees, and local volumes in plain host directories.
+    /// Workloads requiring ZFS-only features (snapshots, replicas, backups,
+    /// block zvols) are not placed on such a node.
+    #[serde(default, rename = "noZfs", skip_serializing_if = "std::ops::Not::not")]
+    pub no_zfs: bool,
 }
 
 impl Platform {
@@ -519,6 +525,7 @@ mod tests {
                 arch: "amd64".into(),
                 linux: true,
                 no_limits: false,
+                no_zfs: false,
             },
             lacks,
             ..NodeStatus::default()
