@@ -107,7 +107,7 @@ checks alone, on a Containerfile or an image. A rebuild reuses the `RUN`
 steps whose inputs did not change.
 
 `legion local` keeps its images and containers apart from a node's: in
-`/var/db/legion-local` as root (`~/.local/share/legion-local` otherwise)
+`/var/lib/legion-local` as root (`~/.local/share/legion-local` otherwise)
 and, with ZFS, under `zroot/legion-local` (`--state-dir`, `--zfs-root`
 and `--no-zfs`, or `LEGION_LOCAL_STATE_DIR`, `LEGION_LOCAL_ZFS_ROOT` and
 `LEGION_LOCAL_NO_ZFS`, choose otherwise). `--vnet` puts a container on

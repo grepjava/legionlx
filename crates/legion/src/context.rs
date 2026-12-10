@@ -19,7 +19,7 @@ use crate::cli::Format;
 /// Built-in default manager address when no flag, env var, or context sets one.
 pub const DEFAULT_SERVER: &str = "127.0.0.1:7470";
 /// Built-in default client identity bundle path.
-pub const DEFAULT_IDENTITY: &str = "/var/db/legion/admin.pem";
+pub const DEFAULT_IDENTITY: &str = "/var/lib/legion/admin.pem";
 /// Built-in default namespace for namespaced commands.
 pub const DEFAULT_NAMESPACE: &str = "default";
 

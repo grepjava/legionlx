@@ -40,7 +40,7 @@ struct Args {
     #[arg(long, global = true, env = "LEGION_SERVER")]
     server: Option<String>,
     /// Credentials: a PEM file with a client certificate, its key and the
-    /// cluster CA (overrides context; default `/var/db/legion/admin.pem`).
+    /// cluster CA (overrides context; default `/var/lib/legion/admin.pem`).
     #[arg(long, global = true, env = "LEGION_IDENTITY")]
     identity: Option<PathBuf>,
     #[command(subcommand)]
@@ -63,10 +63,10 @@ enum Command {
     },
     /// Run the node daemon: the manager, and on Linux the agent.
     Daemon {
-        #[arg(long, default_value = "/var/db/legion")]
+        #[arg(long, default_value = "/var/lib/legion")]
         data_dir: PathBuf,
         /// Runtime files: tasks' secrets and configs.
-        #[arg(long, default_value = "/var/run/legion")]
+        #[arg(long, default_value = "/run/legion")]
         run_dir: PathBuf,
         /// Where a manager serves the API. Every call but `Join` (which
         /// takes a token) needs a cluster certificate.
@@ -235,7 +235,7 @@ enum Command {
         #[arg(long)]
         builder: Option<String>,
         /// An argument put before each of the builder's commands, such as
-        /// `--state-dir=/var/db/legion-builds`; may be given again.
+        /// `--state-dir=/var/lib/legion-builds`; may be given again.
         #[arg(long = "builder-arg", allow_hyphen_values = true)]
         builder_args: Vec<String>,
     },
@@ -256,7 +256,7 @@ enum Command {
         /// Any manager of the cluster, `host:port`.
         #[arg(long)]
         manager: String,
-        #[arg(long, default_value = "/var/db/legion")]
+        #[arg(long, default_value = "/var/lib/legion")]
         data_dir: PathBuf,
         /// Managers only: the address other managers reach this one at
         /// [default: the address this host reaches --manager from, port
@@ -404,7 +404,7 @@ enum Command {
     /// old store is kept beside the new one.
     Restore {
         file: Option<PathBuf>,
-        #[arg(long, default_value = "/var/db/legion")]
+        #[arg(long, default_value = "/var/lib/legion")]
         data_dir: PathBuf,
         /// The address other managers reach this one at. Defaults to the
         /// one the backup records for this manager.
@@ -853,7 +853,7 @@ pub enum ImageCommand {
         /// Its name; by default the one the archive gives.
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, default_value = "/var/db/legion")]
+        #[arg(long, default_value = "/var/lib/legion")]
         data_dir: PathBuf,
         /// The daemon's `--zfs-root` (when loading directly on this host).
         #[arg(long, required_unless_present = "node")]

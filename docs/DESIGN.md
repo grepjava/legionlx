@@ -2693,7 +2693,7 @@ Three operational improvements round out multi-cluster workflows, replica densit
     1. Explicit CLI flags (`--server`, `--identity`, subcommand `-n/--namespace`).
     2. Environment variables (`LEGION_SERVER`, `LEGION_IDENTITY`, `LEGION_NAMESPACE`).
     3. Selected context (`--context <name>` > `LEGION_CONTEXT` > `current` in `contexts.yaml`). An explicit `--context`/`LEGION_CONTEXT` or `current` pointing to an unknown context fails loudly rather than silently targeting localhost.
-    4. Built-in defaults (`127.0.0.1:7470`, `/var/db/legion/admin.pem`, `default`).
+    4. Built-in defaults (`127.0.0.1:7470`, `/var/lib/legion/admin.pem`, `default`).
   - **Default namespace scoping**: a context `namespace` (or `LEGION_NAMESPACE`) replaces the `"default"` fallback on namespaced commands (`get`/`list`/`delete` on namespaced kinds, `run`, `expose`, `logs`, `exec`, `port-forward`, `scale`, `update`, `rollback`, `restart`, `stop`, `start`, `pause`, `resume`, `events`, `volume`, `replication`, `job`, `autoscale`, `secret`, `build`, `app deploy`). Commands whose omitted `-n` intentionally means all namespaces (`audit`, `watch`, `top`, `quota`, `availability`, `alert`, `stack list`), the stack name (`stack deploy|convert|rm`), or the manifest's own namespace (`apply`, `diff`, `volume restore`) keep their existing semantics.
 - **Per-node replica cap (`placement.maxReplicasPerNode`)**:
   - Optional integer (`u32`, `>= 1`) on `Placement` (`Service.spec.placement` and `Job.spec.placement`), serialized as `maxReplicasPerNode` and omitted when unset. Admission rejects `0`. Docker Compose `deploy.placement.max_replicas_per_node` maps directly to `placement.maxReplicasPerNode`.

@@ -707,17 +707,17 @@ fn default_state_dir() -> PathBuf {
     state_dir_named("legion-local")
 }
 
-/// The state directory of `name`: `/var/db/<name>` for root, else
+/// The state directory of `name`: `/var/lib/<name>` for root, else
 /// `~/.local/share/<name>`.
 fn state_dir_named(name: &str) -> PathBuf {
     #[cfg(unix)]
     if unsafe { libc::geteuid() } == 0 {
-        return Path::new("/var/db").join(name);
+        return Path::new("/var/lib").join(name);
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home).join(".local").join("share").join(name);
     }
-    Path::new("/var/db").join(name)
+    Path::new("/var/lib").join(name)
 }
 
 /// The standalone jailer's state, where it kept it by default, moved to
