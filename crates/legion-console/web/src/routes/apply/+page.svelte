@@ -99,7 +99,7 @@
     // One the user may write in, when the top bar has none.
     const ns = session.namespace || writableNamespace('') || 'default';
     if (which === 'service') {
-      yaml = `apiVersion: legion/v1\nkind: Service\nmetadata:\n  name: web\n  namespace: ${ns}\nspec:\n  replicas: 2\n  pod:\n    containers:\n      - name: web\n        image: ghcr.io/daemonless/nginx:latest\n        ports:\n          - name: http\n            containerPort: 80\n`;
+      yaml = `apiVersion: legion/v1\nkind: Service\nmetadata:\n  name: web\n  namespace: ${ns}\nspec:\n  replicas: 2\n  pod:\n    containers:\n      - name: web\n        image: docker.io/library/nginx:alpine\n        ports:\n          - name: http\n            containerPort: 80\n`;
     } else if (which === 'volume') {
       yaml = `apiVersion: legion/v1\nkind: Volume\nmetadata:\n  name: pgdata\n  namespace: ${ns}\nspec:\n  driver: zfs\n  size: 10Gi\n`;
     } else if (which === 'gitrepo') {
@@ -107,7 +107,7 @@
     } else if (which === 'logsink') {
       yaml = `apiVersion: legion/v1\nkind: LogSink\nmetadata:\n  name: loki-app\n  namespace: ${ns}\nspec:\n  loki:\n    url: http://loki.monitoring.svc:3100/loki/api/v1/push\n  buffer:\n    maxMemoryBytes: 4Mi\n    maxDiskBytes: 16Mi\n    batchLines: 200\n    flushInterval: 2s\n`;
     } else {
-      yaml = `apiVersion: legion/v1\nkind: Build\nmetadata:\n  name: custom-jail-1\n  namespace: ${ns}\nspec:\n  image: ghcr.io/your-org/jail-app:v1\n  source:\n    containerfile: |\n      FROM ghcr.io/freebsd/freebsd-runtime:15.1\n      CMD ["/bin/sh", "-c", "sleep 3600"]\n`;
+      yaml = `apiVersion: legion/v1\nkind: Build\nmetadata:\n  name: custom-app-1\n  namespace: ${ns}\nspec:\n  image: ghcr.io/your-org/app:v1\n  source:\n    containerfile: |\n      FROM docker.io/library/alpine:3.21\n      CMD ["/bin/sh", "-c", "sleep 3600"]\n`;
     }
   }
 

@@ -6,20 +6,20 @@ import type { ClusterRegistryStatus, LObject, RegistryImageInspect, RegistrySear
 /** Starting points for a Containerfile. */
 export const TEMPLATES: Record<'minimal' | 'pkg' | 'daemon', string> = {
   minimal:
-    'FROM ghcr.io/freebsd/freebsd-runtime:15.1\nCOPY --chmod=0755 <<EOF /usr/local/bin/entrypoint.sh\n#!/bin/sh\necho "FreeBSD jail ready"\nsleep 3600\nEOF\nCMD ["/usr/local/bin/entrypoint.sh"]\n',
-  pkg: 'FROM ghcr.io/freebsd/freebsd-notoolchain:15.1\nRUN env ASSUME_ALWAYS_YES=yes pkg install -y nginx ca_root_nss && pkg clean -ay\nEXPOSE 80\nCMD ["/usr/local/sbin/nginx", "-g", "daemon off;"]\n',
+    'FROM docker.io/library/alpine:3.21\nCOPY --chmod=0755 <<EOF /usr/local/bin/entrypoint.sh\n#!/bin/sh\necho "Linux container ready"\nsleep 3600\nEOF\nCMD ["/usr/local/bin/entrypoint.sh"]\n',
+  pkg: 'FROM docker.io/library/alpine:3.21\nRUN apk add --no-cache nginx ca-certificates\nEXPOSE 80\nCMD ["/usr/sbin/nginx", "-g", "daemon off;"]\n',
   daemon:
-    'FROM ghcr.io/freebsd/freebsd-runtime:15.1\nWORKDIR /app\nENV APP_ENV=production\nEXPOSE 8080\nCMD ["/bin/sh", "-c", "echo listening on 8080 && sleep 3600"]\n'
+    'FROM docker.io/library/alpine:3.21\nWORKDIR /app\nENV APP_ENV=production\nEXPOSE 8080\nCMD ["/bin/sh", "-c", "echo listening on 8080 && sleep 3600"]\n'
 };
 
-/** A Containerfile that installs FreeBSD's package `name`. */
+/** A Containerfile that installs Alpine Linux's package `name`. */
 export const fromPackages = (name: string) =>
-  `FROM ghcr.io/freebsd/freebsd-notoolchain:15.1\n` +
-  `# The package's name as \`pkg search ${name}\` lists it (FreshPorts has them all).\n` +
-  `RUN env ASSUME_ALWAYS_YES=yes pkg install -y ${name} && pkg clean -ay\n` +
+  `FROM docker.io/library/alpine:3.21\n` +
+  `# Installs the Alpine Linux package \`${name}\`.\n` +
+  `RUN apk add --no-cache ${name}\n` +
   `CMD ["/bin/sh"]\n`;
 
-/** A word of a search, as a package name: what pkg(8) would take. */
+/** A word of a search, normalized as a package name. */
 export const pkgName = (q: string) =>
   q
     .trim()
@@ -31,7 +31,7 @@ export const pkgName = (q: string) =>
 export class SearchDraft {
   query = $state('');
   secret = $state('');
-  source: 'all' | 'freebsd' | 'ghcr' | 'docker' = $state('all');
+  source: 'all' | 'ghcr' | 'docker' = $state('all');
   hits: RegistrySearchHit[] = $state([]);
   /** What the last search was for, once it has answered. */
   searched = $state('');
@@ -48,7 +48,7 @@ export class BuildDraft {
   gitUrl = $state('');
   gitRef = $state('');
   gitPath = $state('');
-  image = $state('ghcr.io/your-org/freebsd-app:v1');
+  image = $state('ghcr.io/your-org/app:v1');
   rollout = $state('');
 }
 

@@ -129,7 +129,7 @@
     <form class="controls" onsubmit={pull}>
       <input
         bind:value={pullRef}
-        placeholder="ghcr.io/freebsd/freebsd-runtime:15.1"
+        placeholder="docker.io/library/alpine:3.21"
         aria-label={t('Image reference')}
         required
       />
@@ -176,7 +176,7 @@
 <TableBar {table} label={t('Filter cached images')} placeholder={t('Filter reference, digest, node…')}>
   <div class="controls">
     <div class="pill-row" role="group" aria-label={t('Filter by workload')}>
-      {#each [{ id: 'all', label: t('Jails & VMs') }, { id: 'jail', label: t('Jails') }, { id: 'vm', label: t('bhyve VMs') }] as const as f (f.id)}
+      {#each [{ id: 'all', label: t('All images') }, { id: 'jail', label: t('Containers') }, { id: 'vm', label: t('VM images') }] as const as f (f.id)}
         <button
           type="button"
           class="pill"
@@ -222,7 +222,7 @@
           <tr>
             <td>
               <strong>{img.reference}</strong>
-              {#if img.vm}<span class="tag">{t('bhyve VM')}</span>{/if}
+              {#if img.vm}<span class="tag">{t('VM')}</span>{/if}
             </td>
             <td>{img.node}</td>
             <td class="muted">{img.os}/{img.arch}</td>

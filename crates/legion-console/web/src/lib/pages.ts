@@ -13,7 +13,7 @@ export function consolePages(): PageEntry[] {
     { href: '/', label: t('Overview'), detail: t('the cluster at a glance') },
     { href: '/alerts', label: t('Alerts'), detail: t('what is wrong now') },
     { href: '/availability', label: t('Availability'), detail: t('what a node lost would take down, and its fixes') },
-    { href: '/topology', label: t('Topology'), detail: t('services, pods and Volumes by node; pf reachability') },
+    { href: '/topology', label: t('Topology'), detail: t('services, pods and Volumes by node; nftables reachability') },
     { href: '/diagnostics', label: t('Diagnostics'), detail: t('legion doctor on every node; support bundle') },
     { href: '/stacks', label: t('Stacks'), detail: t('compose apps: stop, start or remove together') },
     { href: '/deploy', label: t('Deploy'), detail: t('a Service from an image') },

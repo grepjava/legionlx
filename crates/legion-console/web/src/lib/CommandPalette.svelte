@@ -154,7 +154,7 @@
           base.push({
             id: `term:${ns}:${o.metadata.name}`,
             group: actGroup,
-            label: t('Open jail shell: {name}', { name: `${ns}/${o.metadata.name}` }),
+            label: t('Open container shell: {name}', { name: `${ns}/${o.metadata.name}` }),
             detail: t('Workbench'),
             run: () =>
               openWorkbench({

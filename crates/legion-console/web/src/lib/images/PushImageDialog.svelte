@@ -16,7 +16,7 @@
   export function show(img: CachedNodeImage) {
     node = img.node;
     source = img.reference;
-    const leaf = img.reference.split('/').pop() ?? 'jail-app:latest';
+    const leaf = img.reference.split('/').pop() ?? 'app:latest';
     target = img.reference.startsWith('ghcr.io/') ? img.reference : `ghcr.io/owner/${leaf}`;
     studio.pushSecret = studio.secrets[0] ?? '';
     dialog?.showModal();

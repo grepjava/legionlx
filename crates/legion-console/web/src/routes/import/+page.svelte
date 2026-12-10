@@ -163,7 +163,7 @@
     <h2>{app.name}</h2>
     {#if app.description}<p class="muted">{app.description}</p>{/if}
     <p class="muted">
-      {t('From the daemonless catalog. Its data goes on the Volumes it names; a secret it asks for was made up here: note it before deploying.')}
+      {t('From the application catalog. Its data goes on the Volumes it names; a secret it asks for was made up here: note it before deploying.')}
     </p>
   </section>
 {/if}

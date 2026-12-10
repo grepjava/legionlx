@@ -31,17 +31,13 @@
   // with nothing beside it (BuildSource in legion-api), so none of these
   // COPY from the build context: what they need is fetched as they build,
   // or copied from an earlier stage.
-  const JAIL_DEFAULT = 'FROM docker.io/freebsd/freebsd-runtime:15.1\n';
+  const JAIL_DEFAULT = 'FROM docker.io/library/alpine:3.21\n';
   const TEMPLATES = {
     runtime:
-      'FROM docker.io/freebsd/freebsd-runtime:15.1\nCMD ["/bin/sh", "-c", "while :; do date; sleep 60; done"]\n',
-    pkg: 'FROM docker.io/freebsd/freebsd-notoolchain:15.1\nRUN env ASSUME_ALWAYS_YES=yes pkg install -y nginx && pkg clean -ay\nCMD ["/usr/local/sbin/nginx", "-g", "daemon off;"]\n',
-    rust: 'FROM docker.io/freebsd/freebsd-toolchain:15.1 AS build\nRUN env ASSUME_ALWAYS_YES=yes pkg install -y git-lite rust\nRUN git clone --depth 1 https://github.com/org/app /src\nWORKDIR /src\nRUN cargo build --release\n\nFROM docker.io/freebsd/freebsd-runtime:15.1\nCOPY --from=build /src/target/release/app /usr/local/bin/app\nCMD ["/usr/local/bin/app"]\n',
-    // A FreeBSD cloud-init disk: boot it with UEFI, which gives the guest
-    // its address in a NoCloud seed. Checked against the SHA-256 FreeBSD
-    // publishes for it (CHECKSUM.SHA256 beside it), so a changed file
-    // fails the build.
-    vm: 'FROM docker.io/freebsd/freebsd-notoolchain:15.1 AS disk\nRUN fetch -o /disk.img.xz https://download.freebsd.org/releases/VM-IMAGES/15.1-RELEASE/amd64/Latest/FreeBSD-15.1-RELEASE-amd64-BASIC-CLOUDINIT-ufs.raw.xz && sha256 -c 926733d965078b5d635931eccc34022f74f803d35b79c05ccc2ec8a7f0ebcca2 /disk.img.xz && unxz /disk.img.xz\n\nFROM scratch\nCOPY --from=disk /disk.img /disk.img\nLABEL legion.vm.image=true\n'
+      'FROM docker.io/library/alpine:3.21\nCMD ["/bin/sh", "-c", "while :; do date; sleep 60; done"]\n',
+    pkg: 'FROM docker.io/library/alpine:3.21\nRUN apk add --no-cache nginx ca-certificates\nCMD ["/usr/sbin/nginx", "-g", "daemon off;"]\n',
+    rust: 'FROM docker.io/library/rust:1-alpine AS build\nRUN apk add --no-cache git musl-dev\nRUN git clone --depth 1 https://github.com/org/app /src\nWORKDIR /src\nRUN cargo build --release\n\nFROM docker.io/library/alpine:3.21\nCOPY --from=build /src/target/release/app /usr/local/bin/app\nCMD ["/usr/local/bin/app"]\n',
+    vm: 'FROM docker.io/library/alpine:3.21 AS disk\n# Fetch or generate a raw disk image at /disk.img\n\nFROM scratch\nCOPY --from=disk /disk.img /disk.img\nLABEL legion.vm.image=true\n'
   } as const;
 
   /** Whether a Containerfile COPYs or ADDs from its build context, which
@@ -78,7 +74,7 @@
   let vmCpus = $state(1);
   let vmMemory = $state('512Mi');
   // VmBoot in legion-api: `freebsd` (bhyveload) or `uefi`.
-  let vmBoot = $state<'freebsd' | 'uefi'>('freebsd');
+  let vmBoot = $state<'freebsd' | 'uefi'>('uefi');
 
   let error = $state('');
   let busy = $state(false);
@@ -297,9 +293,9 @@
         aria-pressed={target === 'jail'}
         onclick={() => selectTarget('jail')}
       >
-        <strong>{t('FreeBSD Jail Image')}</strong>
+        <strong>{t('Linux Container Image')}</strong>
         <span class="muted">
-          {t('Build an OCI jail image from Git source or a Containerfile on a builder node, push to a registry, and optionally roll out a Service.')}
+          {t('Build an OCI container image from Git source or a Containerfile on a builder node, push to a registry, and optionally roll out a Service.')}
         </span>
       </button>
       <button
@@ -309,9 +305,9 @@
         aria-pressed={target === 'vm'}
         onclick={() => selectTarget('vm')}
       >
-        <strong>{t('bhyve Virtual Machine')}</strong>
+        <strong>{t('Virtual Machine Image')}</strong>
         <span class="muted">
-          {t('Build a VM OCI image (/disk.img) from Git source or Containerfile, package local disks with `legion build vm`, or deploy a bhyve VM Service.')}
+          {t('Build a VM OCI image (/disk.img) from Git source or Containerfile, package local disks with `legion build vm`, or deploy a VM Service.')}
         </span>
       </button>
     </div>
@@ -321,8 +317,8 @@
   {:else if step === 2}
     <h2>
       {target === 'jail'
-        ? t('2. Choose FreeBSD Jail source')
-        : t('2. Choose bhyve VM source or image')}
+        ? t('2. Choose Linux Container source')
+        : t('2. Choose VM source or image')}
     </h2>
 
     {#if target === 'vm'}
@@ -348,7 +344,7 @@
             onclick={() => (vmAction = 'deploy')}
           >
             <strong>{t('Deploy existing VM image')}</strong>
-            <span class="muted">{t('Launch a bhyve VM Service from an existing /disk.img OCI image.')}</span>
+            <span class="muted">{t('Launch a VM Service from an existing /disk.img OCI image.')}</span>
           </button>
         {/if}
       </div>
@@ -358,7 +354,7 @@
       <div class="build">
         <label>
           {t('Service name')}
-          <input bind:value={vmServiceName} aria-label={t('Service name')} placeholder="freebsd-vm" required />
+          <input bind:value={vmServiceName} aria-label={t('Service name')} placeholder="linux-vm" required />
         </label>
         <label>
           {t('VM OCI image')} <span class="muted">{t('(containing /disk.img)')}</span>
@@ -411,7 +407,7 @@
             <span class="muted">{t('Templates:')}</span>
             {#if target === 'jail'}
               <button type="button" class="sm" onclick={() => applyTemplate('runtime')}>{t('Minimal runtime')}</button>
-              <button type="button" class="sm" onclick={() => applyTemplate('pkg')}>{t('FreeBSD pkg')}</button>
+              <button type="button" class="sm" onclick={() => applyTemplate('pkg')}>{t('Alpine apk')}</button>
               <button type="button" class="sm" onclick={() => applyTemplate('rust')}>{t('Rust multi-stage')}</button>
             {:else}
               <button type="button" class="sm" onclick={() => applyTemplate('vm')}>{t('VM disk.img')}</button>
@@ -470,7 +466,7 @@
           <label>
             {t('Boot loader')}
             <select bind:value={vmBoot} aria-label={t('Boot loader')}>
-              <option value="freebsd">{t('FreeBSD loader (bhyveload)')}</option>
+              <option value="freebsd">{t('Direct boot')}</option>
               <option value="uefi">{t('UEFI (cloud-init)')}</option>
             </select>
           </label>
@@ -527,7 +523,7 @@
     <h2>{t('4. Review & launch')}</h2>
     <dl class="kv">
       <dt>{t('Workload')}</dt>
-      <dd>{target === 'jail' ? t('FreeBSD Jail') : t('bhyve VM')}</dd>
+      <dd>{target === 'jail' ? t('Linux Container') : t('Virtual Machine')}</dd>
       <dt>{t('Namespace')}</dt>
       <dd class="mono">{namespace}</dd>
       {#if target === 'vm' && vmAction === 'deploy'}
@@ -537,7 +533,7 @@
         <dd class="mono">{vmImage}</dd>
         <dt>{t('Resources')}</dt>
         <dd class="mono">
-          {vmCpus} vCPU · {vmMemory} · {vmBoot === 'uefi' ? t('UEFI (cloud-init)') : t('FreeBSD loader (bhyveload)')}
+          {vmCpus} vCPU · {vmMemory} · {vmBoot === 'uefi' ? t('UEFI (cloud-init)') : t('Direct boot')}
         </dd>
       {:else}
         <dt>{t('Source')}</dt>

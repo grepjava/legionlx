@@ -104,7 +104,7 @@
 </header>
 <p class="muted">
   {t(
-    'Search FreeBSD jail & OCI images, inspect multi-arch manifests and cosign signatures, package custom jails from Containerfiles or Git, push directly to GitHub Container Registry (ghcr.io), or export and load offline .tar image archives.'
+    'Search Linux OCI images, inspect multi-arch manifests and cosign signatures, package custom containers from Containerfiles or Git, push directly to GitHub Container Registry (ghcr.io), or export and load offline .tar image archives.'
   )}
 </p>
 

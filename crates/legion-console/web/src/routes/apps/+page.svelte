@@ -36,7 +36,7 @@
 </header>
 <p class="muted">
   {t(
-    'FreeBSD applications from the daemonless catalog, ready to deploy as a stack. Each opens on Import compose with what it asks for filled in, to look over before it is deployed.'
+    'Ready-to-deploy applications from the catalog. Each opens on Import compose with what it asks for filled in, to look over before it is deployed.'
   )}
 </p>
 

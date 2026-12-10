@@ -701,8 +701,8 @@
       <label>
         {t('Volume mode')}
         <select bind:value={cVolumeMode}>
-          <option value="filesystem">{t('Filesystem dataset (jail pods)')}</option>
-          <option value="block">{t('Block zvol (bhyve VM disk)')}</option>
+          <option value="filesystem">{t('Filesystem dataset (container pods)')}</option>
+          <option value="block">{t('Block zvol (raw block volume)')}</option>
         </select>
       </label>
       <label>

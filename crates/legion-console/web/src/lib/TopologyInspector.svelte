@@ -1,7 +1,7 @@
 <script lang="ts">
-  // The Topology page's side panel: for one Service, what pf lets in and
-  // out, the connections the nodes saw, its CARP addresses, published
-  // ports, Routes and Volumes.
+  // The Topology page's side panel: for one Service, what nftables lets in
+  // and out, the connections the nodes saw, its virtual IP addresses,
+  // published ports, Routes and Volumes.
   import type { Balancer, ConnectionEdge, LObject, ReachEdge } from './api.ts';
   import { t } from './i18n.svelte.ts';
   import { routeBackends, routeServices } from './route.ts';
@@ -54,13 +54,13 @@
   }
 </script>
 
-<aside class="card pf-inspector" aria-label={t('Packet filter inspector')}>
+<aside class="card pf-inspector" aria-label={t('Network policy inspector')}>
   <h2>
     <a href={link('Service', name)}>{name}</a>
   </h2>
   <p class="muted">{svcNote(service)}</p>
 
-  <h3>{t('Inbound PF allow rules')}</h3>
+  <h3>{t('Inbound allow rules')}</h3>
   {#if inbound.length}
     <ul class="plain mono">
       {#each inbound as e (`${e.from_job ? 'job:' : ''}${e.from}->${e.to}`)}
@@ -71,7 +71,7 @@
     <p class="muted">{t('Isolated: no inbound peers allowed.')}</p>
   {/if}
 
-  <h3>{t('Outbound PF allow rules')}</h3>
+  <h3>{t('Outbound allow rules')}</h3>
   {#if outbound.length}
     <ul class="plain mono">
       {#each outbound as e (`${e.from}->${e.to}`)}
@@ -103,7 +103,7 @@
   {/if}
 
   {#if vips.length}
-    <h3>{t('CARP VIPs')}</h3>
+    <h3>{t('Virtual IPs')}</h3>
     <ul class="plain mono">
       {#each vips as b (b.address)}
         <li>{b.address} (vhid {b.vhid})</li>

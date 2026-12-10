@@ -225,13 +225,13 @@
     )}
   </p>
   <ol>
-    <li>{t('Stop its daemon:')} <code>service legion stop</code></li>
+    <li>{t('Stop its daemon:')} <code>systemctl stop legion</code></li>
     <li>
       {t('Restore the backup into its data directory:')}
-      <code>legion restore legion-backup-….json --data-dir /var/db/legion</code>
+      <code>legion restore legion-backup-….json --data-dir /var/lib/legion</code>
       {t('(add --unlock-key-file with autolock on; the old store is kept beside the new one)')}
     </li>
-    <li>{t('Start its daemon:')} <code>service legion start</code>. {t("It is now the cluster's only manager.")}</li>
+    <li>{t('Start its daemon:')} <code>systemctl start legion</code>. {t("It is now the cluster's only manager.")}</li>
     <li>
       {t('Have the other managers join it again, each from an empty data directory, with a manager join token from it.')}
     </li>

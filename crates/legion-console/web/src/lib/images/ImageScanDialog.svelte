@@ -1,5 +1,5 @@
 <script lang="ts">
-  // A node's cached image audited against FreeBSD's VuXML.
+  // A node's cached image audited for known package vulnerabilities.
   import { api, type CachedNodeImage, type ImageScan } from '../api.ts';
   import { lightDismiss } from '../dialog.ts';
   import { t, tn } from '../i18n.svelte.ts';
@@ -38,7 +38,7 @@
   {:else if !scan}
     <p class="muted">{t('Auditing its packages…')}</p>
   {:else if !scan.packages.length}
-    <p>{t('No FreeBSD package database in this image: nothing to audit.')}</p>
+    <p>{t('No supported package database in this image: nothing to audit.')}</p>
   {:else}
     <p>
       {#if scan.vulnerable.length}
@@ -46,7 +46,7 @@
       {:else}
         <span class="state good">{t('no known vulnerability')}</span>
       {/if}
-      {tn('1 package checked against FreeBSD’s VuXML', '{n} packages checked against FreeBSD’s VuXML', scan.packages.length)}
+      {tn('1 package audited', '{n} packages audited', scan.packages.length)}
     </p>
     {#if scan.used_by.length}
       <p>{t('Used by: {who}', { who: scan.used_by.join(', ') })}</p>

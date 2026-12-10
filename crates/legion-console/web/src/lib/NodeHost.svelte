@@ -181,7 +181,7 @@
 <h2>{t('Host')}</h2>
 {#if host}
   <dl class="facts">
-    <dt>{t('FreeBSD')}</dt>
+    <dt>{t('Linux')}</dt>
     <dd>{host.release}{#if host.kernel && host.kernel !== host.release}<span class="muted"> · {t('kernel {k}', { k: host.kernel })}</span>{/if}</dd>
     {#if host.boot}<dt>{t('Boot')}</dt><dd>{host.boot}</dd>{/if}
     {#if load}<dt>{t('Load')}</dt><dd title={t('Over 1, 5 and 15 minutes')}>{load}</dd>{/if}

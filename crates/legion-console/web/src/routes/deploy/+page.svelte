@@ -129,8 +129,8 @@
         <label>
           {t('Workload')}
           <select bind:value={form.workload} aria-label={t('Workload')}>
-            <option value="jail">{t('Jail container')}</option>
-            <option value="vm">{t('bhyve VM')}</option>
+            <option value="jail">{t('Linux container')}</option>
+            <option value="vm">{t('Virtual machine')}</option>
           </select>
         </label>
         {#if isVm}
@@ -186,7 +186,7 @@
               {t('Boot')}
               <select bind:value={form.vmBoot} aria-label={t('Boot')}>
                 <option value="uefi">UEFI (cloud-init)</option>
-                <option value="freebsd">FreeBSD (bhyveload)</option>
+                <option value="freebsd">Direct boot</option>
               </select>
             </label>
           </div>

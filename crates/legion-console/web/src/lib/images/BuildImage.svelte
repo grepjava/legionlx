@@ -84,7 +84,7 @@
 
 <div class="split-pane">
   <section class="card">
-    <h2>{t('Package jail image & push to GHCR')}</h2>
+    <h2>{t('Package container image & push to GHCR')}</h2>
     <form class="stacked-form" onsubmit={start}>
       <div class="controls">
         <label class="choice">
@@ -98,10 +98,10 @@
         {#if d.from === 'containerfile'}
           <span class="muted">{t('Starter:')}</span>
           <button type="button" class="sm" onclick={() => (d.containerfile = TEMPLATES.minimal)}>
-            {t('FreeBSD minimal')}
+            {t('Alpine minimal')}
           </button>
           <button type="button" class="sm" onclick={() => (d.containerfile = TEMPLATES.pkg)}>
-            {t('FreeBSD nginx pkg')}
+            {t('Alpine nginx')}
           </button>
           <button type="button" class="sm" onclick={() => (d.containerfile = TEMPLATES.daemon)}>
             {t('App daemon')}
@@ -139,7 +139,7 @@
               type="button"
               class="sm"
               onclick={() => {
-                d.image = `local://${studio.namespace}/freebsd-app:v1`;
+                d.image = `local://${studio.namespace}/linux-app:v1`;
                 studio.buildSecret = '';
               }}
             >
@@ -150,8 +150,8 @@
         <input
           bind:value={d.image}
           placeholder={studio.clusterRegistry?.enabled
-            ? `local://${studio.namespace}/jail-service:v1`
-            : 'ghcr.io/your-org/jail-service:v1'}
+            ? `local://${studio.namespace}/app:v1`
+            : 'ghcr.io/your-org/app:v1'}
           required
         />
         {#if d.image.trim().startsWith('local://')}
@@ -239,7 +239,7 @@
     {:else}
       <p class="muted">
         {t(
-          'No Builds in this namespace yet. Label at least one FreeBSD node with legion.builder=true to execute jailer image builds.'
+          'No Builds in this namespace yet. Label at least one Linux node with legion.builder=true to execute image builds.'
         )}
       </p>
     {/if}

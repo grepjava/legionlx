@@ -72,7 +72,7 @@
           : [t('Preferred, not required: new tasks go to other nodes where they can, and running ones stay.')];
       case 'published':
         return [
-          t('The address is held by one ready node at a time, moved by CARP if it is lost; it must be free on the nodes’ network.')
+          t('The address is held by one ready node at a time, moved automatically if it is lost; it must be free on the nodes’ network.')
         ];
       default:
         return [];
@@ -123,7 +123,7 @@
       {:else if finding.reason === 'published'}
         <div class="row">
           <label>{t('Load balancer address')} <input bind:value={address} placeholder="192.168.1.250" aria-invalid={addressBad} /></label>
-          <label>{t('CARP vhid (1 to 255)')} <input type="number" min="1" max="255" bind:value={vhid} /></label>
+          <label>{t('Virtual IP ID (1 to 255)')} <input type="number" min="1" max="255" bind:value={vhid} /></label>
         </div>
       {/if}
       {#if !(finding.reason === 'one-replica' && shared.length)}
@@ -133,10 +133,10 @@
       <p class="muted" aria-busy="true">{t('Reading it…')}</p>
     {/if}
   {:else if finding.reason === 'managers' || finding.reason === 'leaders'}
-    <p>{t('On a manager, make a token; then join a third manager, or a witness on any small FreeBSD machine both reach:')}</p>
+    <p>{t('On a manager, make a token; then join a third manager, or a witness on any small Linux machine both reach:')}</p>
     <pre class="mono">legion join-token manager
 legion join --witness --manager MANAGER:7470 TOKEN   # {t('on the witness')}
-service legion start</pre>
+systemctl start legion</pre>
     <p>{t('Or make a worker a full manager in place, its tasks running on:')}</p>
     <pre class="mono">legion node promote NODE</pre>
   {:else if finding.reason === 'nodes'}

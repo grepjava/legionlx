@@ -40,6 +40,6 @@ describe('the image studio', () => {
   it('reads a search as a package name and builds an image installing it', () => {
     expect(pkgName('  PostgreSQL17-Server! ')).toBe('postgresql17-server');
     expect(pkgName('c++ py3.11')).toBe('c++py3.11');
-    expect(fromPackages('nginx')).toContain('pkg install -y nginx && pkg clean -ay');
+    expect(fromPackages('nginx')).toContain('apk add --no-cache nginx');
   });
 });

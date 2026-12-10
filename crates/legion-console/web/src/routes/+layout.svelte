@@ -19,7 +19,7 @@
   import CommandPalette from '#lib/CommandPalette.svelte';
   import Confirm from '#lib/Confirm.svelte';
   import Toasts from '#lib/Toasts.svelte';
-  import FreeBsdLogo from '#lib/FreeBsdLogo.svelte';
+  import LegionLogo from '#lib/LegionLogo.svelte';
   import Shortcuts, { CHORDS } from '#lib/Shortcuts.svelte';
   import { routeDrop, sortable } from '#lib/drop.svelte.ts';
   import {
@@ -687,7 +687,7 @@
         <span class="sr-only">{t('Side bar')}</span>
       </button>
       <a class="topbar-brand" href="/">
-        <FreeBsdLogo size={24} />
+        <LegionLogo size={24} />
         <span class="brand-title"><strong>Legion</strong></span>
         {#if session.settings.name}
           <span class="topbar-cluster">· {session.settings.name}</span>

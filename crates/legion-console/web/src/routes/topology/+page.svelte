@@ -522,7 +522,7 @@
   // What a task shows on its second line, and so what its link is named
   // by first.
   const taskLine = (tk: LObject) =>
-    `${isVm(tk) ? 'bhyve' : 'jail'} · ${tk.status?.paused ? 'paused' : (tk.status?.ip ?? tk.status?.state ?? '')}${
+    `${isVm(tk) ? 'vm' : 'container'} · ${tk.status?.paused ? 'paused' : (tk.status?.ip ?? tk.status?.state ?? '')}${
       byNode ? '' : ` · ${tk.spec?.node ?? ''}`
     }`;
   const link = (kind: string, name: string) => `/k/${kind}/${namespace}/${name}`;
@@ -584,7 +584,7 @@
   <div class="topo-layout">
     <div class="card canvas-card">
       <div class="controls">
-        <span class="muted">{t('Inspect PF rules for Service:')}</span>
+        <span class="muted">{t('Inspect nftables rules for Service:')}</span>
         {#each services as s (s.metadata.name)}
           <button
             type="button"
@@ -684,7 +684,7 @@
           <!-- Tier Headers -->
           <text class="tier-head" x={X_ROUTE} y={20}>{t('INGRESS / ROUTES')}</text>
           <text class="tier-head" x={X_SVC_CX - 34} y={20}>{t('SERVICES')}</text>
-          <text class="tier-head" x={X_TASK} y={20}>{byNode ? t('NODES / PODS') : t('PODS (JAILS / VMS)')}</text>
+          <text class="tier-head" x={X_TASK} y={20}>{byNode ? t('NODES / PODS') : t('PODS')}</text>
           {#if volumeNames.length}
             <text class="tier-head" x={X_VOL} y={20}>{t('VOLUMES')}</text>
           {/if}

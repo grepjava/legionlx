@@ -1,8 +1,8 @@
 <script lang="ts">
-  // The Images page's search tab: the FreeBSD catalog, Docker Hub and
-  // ghcr.io searched, any image's manifest inspected (platforms, tags,
-  // cosign signature, whether Legion can run it), and an offer to build
-  // from FreeBSD's packages when no FreeBSD image is found.
+  // The Images page's search tab: Docker Hub and ghcr.io searched, any
+  // image's manifest inspected (platforms, tags, cosign signature, whether
+  // Legion can run it), and an offer to build an Alpine Linux image when no
+  // matching image is found.
   import { untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { api } from '../api.ts';
@@ -20,19 +20,11 @@
   const filteredHits = $derived(
     s.hits.filter((h) => {
       const isGhcr = h.source === 'ghcr.io' || h.name.startsWith('ghcr.io/');
-      if (s.source === 'freebsd' && h.source !== 'freebsd-catalog') return false;
       if (s.source === 'ghcr' && !isGhcr) return false;
       if (s.source === 'docker' && h.source !== 'docker-hub') return false;
-      // Whether a hit is a VM image is in its config's labels
-      // (legion.vm.image, as `legion build vm` sets it), which a search
-      // does not fetch: the inspector shows it.
       return true;
     })
   );
-  // Whether the search found a FreeBSD image: if not, the offer to build
-  // one from FreeBSD's packages, which have far more software than any
-  // registry has FreeBSD images of.
-  const freebsdFound = $derived(s.hits.some((h) => h.os === 'freebsd'));
 
   async function search(e?: Event) {
     e?.preventDefault();
@@ -88,12 +80,12 @@
 
 <div class="split-pane">
   <section class="card">
-    <h2>{t('Search FreeBSD catalog, Docker Hub & ghcr.io')}</h2>
+    <h2>{t('Search Docker Hub & ghcr.io')}</h2>
     <form class="controls" onsubmit={search}>
       <input
         type="search"
         bind:value={s.query}
-        placeholder={t('freebsd, postgres, or ghcr.io/owner/repo…')}
+        placeholder={t('alpine, postgres, or ghcr.io/owner/repo…')}
         aria-label={t('Search images')}
       />
       <select bind:value={s.secret} aria-label={t('GHCR login Secret')}>
@@ -106,7 +98,7 @@
     </form>
 
     <div class="pill-row" role="group" aria-label={t('Filter by source')}>
-      {#each [{ id: 'all', label: t('All sources') }, { id: 'freebsd', label: t('FreeBSD catalog') }, { id: 'ghcr', label: 'ghcr.io' }, { id: 'docker', label: 'Docker Hub' }] as const as f (f.id)}
+      {#each [{ id: 'all', label: t('All sources') }, { id: 'ghcr', label: 'ghcr.io' }, { id: 'docker', label: 'Docker Hub' }] as const as f (f.id)}
         <button
           type="button"
           class="pill"
@@ -117,26 +109,16 @@
       {/each}
     </div>
 
-    {#if s.searched && !searching && !freebsdFound && pkgName(s.searched) && !s.searched.startsWith('ghcr.io/')}
+    {#if s.searched && !searching && !s.hits.length && pkgName(s.searched) && !s.searched.startsWith('ghcr.io/')}
       {@const name = pkgName(s.searched)}
       <div class="build-offer" role="status">
         <p>
-          {s.hits.length
-            ? t('No FreeBSD image of “{query}” was found: those listed are for Linux, or their OS is not known.', {
-                query: s.searched
-              })
-            : t('No FreeBSD image of “{query}” was found.', { query: s.searched })}
-          {t('FreeBSD’s packages have far more software than registries have FreeBSD images of: build an image that installs one.')}
+          {t('No image of “{query}” was found.', { query: s.searched })}
+          {t('Build a minimal Alpine Linux image that installs this package.')}
         </p>
         <div class="controls">
           <button type="button" class="sm primary" data-look onclick={() => onbuild(name)}
-            >{t('Build from FreeBSD packages')}</button
-          >
-          <a
-            class="button sm"
-            href="https://www.freshports.org/search.php?query={encodeURIComponent(name)}&search=go&stype=name&method=match"
-            target="_blank"
-            rel="noopener noreferrer">{t('Find the package’s name on FreshPorts')}</a
+            >{t('Build from Alpine packages')}</button
           >
         </div>
       </div>
@@ -150,22 +132,18 @@
               <strong class="mono">{h.name}</strong>
               <span>
                 <span class="tag"
-                  >{h.source === 'freebsd-catalog' ? t('catalog') : h.source === 'ghcr.io' ? 'ghcr.io' : 'Docker Hub'}</span
+                  >{h.source === 'ghcr.io' ? 'ghcr.io' : h.source === 'docker-hub' ? 'Docker Hub' : h.source}</span
                 >
-                {#if h.os === 'freebsd'}
-                  <span class="state good">{t('FreeBSD jail')}</span>
-                {:else if h.os === 'linux'}
-                  <span
-                    class="state wait"
-                    title={t('Runs in a jail through the Linux ABI, on nodes started with --linux; not every Linux image works (docs/LINUX.md)')}
-                    >{t('Linux: --linux nodes')}</span
-                  >
+                {#if h.os === 'linux'}
+                  <span class="state good">{t('Linux container')}</span>
                 {:else if h.source === 'docker-hub'}
                   <span
-                    class="state wait"
-                    title={t('Most Docker Hub images are built for Linux: Inspect OCI shows which OS this one is for')}
-                    >{t('likely Linux')}</span
+                    class="state good"
+                    title={t('Inspect OCI shows which OS and architectures this image supports')}
+                    >{t('Linux OCI')}</span
                   >
+                {:else if h.os}
+                  <span class="state wait">{h.os}</span>
                 {:else}
                   <span class="state" title={t('Inspect OCI shows which OS it is for')}>{t('OS not known')}</span>
                 {/if}
@@ -212,7 +190,7 @@
     >
       <input
         bind:value={s.inspectInput}
-        placeholder="ghcr.io/freebsd/freebsd-runtime:15.1"
+        placeholder="docker.io/library/alpine:3.21"
         aria-label={t('Image to inspect')}
         required
       />
@@ -243,15 +221,12 @@
         <dt>{t('Workload')}</dt>
         <dd>
           {#if inspected.run?.labels?.['legion.vm.image'] === 'true'}
-            {t('bhyve VM')}
-          {:else if inspected.os === 'freebsd'}
-            {t('FreeBSD Jail')}
+            {t('VM image')}
           {:else if inspected.os === 'linux'}
-            <span class="state wait">{t('Linux image')}</span>
-            {t('runs in a jail through the Linux ABI, only on nodes started with --linux, and not every Linux image works there')}
+            <span class="state good">{t('Linux container')}</span>
           {:else}
             <span class="state bad">{t('Not runnable')}</span>
-            {t('built for {os}: Legion runs FreeBSD images, and Linux ones on --linux nodes', {
+            {t('built for {os}: Legion runs Linux OCI container images', {
               os: inspected.os || t('an OS it does not say')
             })}
           {/if}
@@ -289,7 +264,7 @@
     {:else}
       <p class="muted">
         {t(
-          'Enter any ghcr.io, Docker Hub, or private OCI reference to inspect its manifest digest, FreeBSD/Linux architectures, cosign verification, and available tags.'
+          'Enter any ghcr.io, Docker Hub, or private OCI reference to inspect its manifest digest, Linux architectures, cosign verification, and available tags.'
         )}
       </p>
     {/if}

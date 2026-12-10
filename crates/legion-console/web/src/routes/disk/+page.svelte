@@ -131,7 +131,7 @@
           {/each}
           {#if n.build_bytes}
             <tr>
-              <th scope="row">{t('Build store (jailer, beside Legion’s)')}</th>
+              <th scope="row">{t('Build store (beside Legion’s)')}</th>
               <td>{bytes(n.build_bytes)}</td>
               <td></td>
               <td>
@@ -143,7 +143,7 @@
                     reclaim(n.node, {
                       op: 'prune-builds',
                       label: t('Prune the build cache'),
-                      ask: t('Remove the layers and cache no image in jailer’s store on {node} uses?', {
+                      ask: t('Remove the unused layers and cache in the build store on {node}?', {
                         node: n.node
                       })
                     })}>{t('Prune the build cache')}</button

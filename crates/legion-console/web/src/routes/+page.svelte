@@ -590,10 +590,10 @@
 {/if}
 
 {#if balancers.length}
-  <h2>{t('CARP virtual IPs')}</h2>
+  <h2>{t('Virtual IPs')}</h2>
   <TableBar table={vipTable} label={t('Search virtual IPs')} />
   <table>
-    <caption class="sr-only">{t('CARP load balancers')}</caption>
+    <caption class="sr-only">{t('Load balancers')}</caption>
     <thead>
       <tr>
         <SortTh table={vipTable} col="service">{t('Service')}</SortTh>
@@ -668,10 +668,10 @@
 {/if}
 
 {#if running.length}
-  <h2>{t('Running jail tasks')}</h2>
+  <h2>{t('Running tasks')}</h2>
   <TableBar table={runningTable} label={t('Search running tasks')} />
   <table>
-    <caption class="sr-only">{t('Running jail tasks')}</caption>
+    <caption class="sr-only">{t('Running tasks')}</caption>
     <thead>
       <tr>
         <SortTh table={runningTable} col="task">{t('Task')}</SortTh>
@@ -719,7 +719,7 @@
       {/each}
     </tbody>
   </table>
-  <Pager table={runningTable} label={t('Running jail tasks')} />
+  <Pager table={runningTable} label={t('Running tasks')} />
 {/if}
 
 <h2>{t('Quotas')}</h2>
