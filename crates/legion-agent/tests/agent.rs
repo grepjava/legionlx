@@ -550,7 +550,7 @@ async fn runs_a_pod() {
     assert_eq!(node.spec["availability"], "active");
     assert_eq!(
         h.sys.modules().into_iter().collect::<Vec<_>>(),
-        ["bridge", "nf_tables", "veth", "wireguard"]
+        ["br_netfilter", "bridge", "nf_tables", "veth", "wireguard"]
     );
 
     // The pod is a Linux network namespace and each container gets its own

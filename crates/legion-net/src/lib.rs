@@ -311,7 +311,14 @@ impl PodNetwork {
     pub fn attach(&self, sys: &dyn Sys, id: &str, netns: &str, ip: Ipv4Addr) -> Result<(), Error> {
         let host = self.host_interface(id);
         if sys.interfaces(None)?.contains(&host) {
-            return Ok(());
+            if sys
+                .interfaces(Some(netns))?
+                .iter()
+                .any(|i| i == POD_INTERFACE)
+            {
+                return Ok(());
+            }
+            sys.interface_destroy(&host)?;
         }
         let peer = named_interface("vp", id);
         sys.veth_create(&host, &peer)?;

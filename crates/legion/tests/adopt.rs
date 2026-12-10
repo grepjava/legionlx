@@ -89,7 +89,7 @@ fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 struct Pod {
     task: String,
     ip: String,
-    jid: u64,
+    pod_id: String,
     container: String,
     /// The container's first process.
     pid: String,
@@ -158,8 +158,8 @@ impl Lab {
             .append(true)
             .open(self.dir.join("daemon.log"))
             .unwrap();
-        let child = Command::new("ip")
-            .args(["netns", "exec", NETNS, LEGION])
+        let child = Command::new("nsenter")
+            .args([&format!("--net=/var/run/netns/{NETNS}"), LEGION])
             .args(["daemon", "--listen", SERVER, "--node-name", "adopt"])
             .args(["--advertise", SERVER, "--zfs-root", &self.zfs_root])
             .arg("--data-dir")
@@ -195,12 +195,11 @@ impl Lab {
         self.logged("adopted running pod") == n && self.ready(n as u64)
     }
 
-    /// The pod id a task's status gives.
-    fn jid(&self, task: &str) -> Option<u64> {
-        self.tasks()
-            .iter()
-            .find(|t| t["metadata"]["name"] == task)?["status"]["jid"]
-            .as_u64()
+    /// The pod infra record id (network namespace identity) for `task`.
+    fn pod_id(&self, task: &str) -> Option<String> {
+        self.records()
+            .get(&format!("shop_{task}"))
+            .map(|(id, _)| id.clone())
     }
 
     /// As a crash would: no chance to clean up.
@@ -334,11 +333,12 @@ impl Lab {
             .iter()
             .map(|t| {
                 let task = t["metadata"]["name"].as_str().unwrap().to_owned();
+                let (pod_id, _) = records[&format!("shop_{task}")].clone();
                 let (container, _) = records[&format!("shop_{task}_beat")].clone();
                 let pid = self.container_pid(&container);
                 Pod {
                     ip: t["status"]["ip"].as_str().unwrap().to_owned(),
-                    jid: t["status"]["jid"].as_u64().unwrap(),
+                    pod_id,
                     task,
                     container,
                     pid,
@@ -492,8 +492,8 @@ fn pods_outlive_the_daemon() {
     let now = lab.pods();
     assert_eq!(now[1], pods[1], "the other pod untouched");
     assert_eq!(
-        (&now[0].task, &now[0].ip, now[0].jid),
-        (&pods[0].task, &pods[0].ip, pods[0].jid),
+        (&now[0].task, &now[0].ip, &now[0].pod_id),
+        (&pods[0].task, &pods[0].ip, &pods[0].pod_id),
         "restarted in its pod"
     );
     assert_ne!(now[0].pid, pods[0].pid, "a new process");
@@ -523,7 +523,7 @@ fn pods_outlive_the_daemon() {
     lab.start();
     wait("the lost pod replaced", 120, || {
         lab.logged("removing an incomplete pod") == 1
-            && lab.jid(&pods[1].task).is_some_and(|jid| jid != pods[1].jid)
+            && lab.pod_id(&pods[1].task).is_some_and(|id| id != pods[1].pod_id)
             && lab.ready(2)
             && lab.records().len() == 4
             // The other pod taken over: the stored readiness may still be

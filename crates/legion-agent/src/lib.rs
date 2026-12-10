@@ -1264,6 +1264,12 @@ async fn policing_loop(
 /// Enables `br_netfilter` bridge netfilter sysctls so bridged pod frames
 /// traverse netfilter hooks cleanly when network policies are enforced.
 fn filter_bridges(sys: &dyn Sys) -> Result<(), String> {
+    if matches!(
+        sys.kld_state("br_netfilter"),
+        Ok(legion_sys::KldState::Available)
+    ) {
+        let _ = sys.kld_load("br_netfilter");
+    }
     for name in [
         "net.bridge.bridge-nf-call-iptables",
         "net.bridge.bridge-nf-call-ip6tables",

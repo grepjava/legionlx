@@ -67,6 +67,7 @@ else
     STAGE="$(mktemp -d)"
     trap 'rm -rf "$STAGE"' EXIT
 fi
+chmod 0755 "$STAGE"
 
 mkdir -p \
     "$STAGE/DEBIAN" \
@@ -103,6 +104,8 @@ install -m 0755 "$ROOT/packaging/volume-plugins/rclone" "$STAGE/usr/share/legion
 install -m 0644 "$ROOT/packaging/volume-plugins/README.md" "$STAGE/usr/share/legion/volume-plugins/README.md"
 install -m 0644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/legion/copyright"
 install -m 0644 "$ROOT/README.md" "$STAGE/usr/share/doc/legion/README.md"
+
+find "$STAGE" -type d -exec chmod 0755 {} +
 
 INSTALLED_KB="$(du -sk "$STAGE" | awk '{print $1}')"
 

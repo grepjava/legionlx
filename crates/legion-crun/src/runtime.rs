@@ -490,7 +490,7 @@ fn reap(
     mut signals: mpsc::UnboundedReceiver<libc::c_int>,
     execs: Execs,
     exec_id: String,
-    _hold: Option<tempfile::TempDir>,
+    hold: Option<tempfile::TempDir>,
 ) {
     tokio::spawn(async move {
         let status = loop {
@@ -504,6 +504,7 @@ fn reap(
                 }
             }
         };
+        drop(hold);
         let got = status.map(exit_code).unwrap_or(255);
         let _ = code.send(Some(got));
         tokio::time::sleep(EXEC_KEPT).await;

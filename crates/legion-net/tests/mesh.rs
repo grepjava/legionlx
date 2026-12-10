@@ -9,10 +9,19 @@
 use legion_net::mesh::{self, Mesh, Peer};
 use legion_sys::{Shell, Sys};
 
+struct Cleanup<'a>(&'a Shell);
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.interface_destroy(mesh::INTERFACE);
+    }
+}
+
 #[test]
 #[ignore = "needs root or CAP_NET_ADMIN and Linux wireguard module"]
 fn wireguard_mesh_configures_interface_and_peers() {
     let sys = Shell::new();
+    let _cleanup = Cleanup(&sys);
     let subnet = "10.200.1.0/24".parse().unwrap();
     let privkey = sys.wg_genkey().unwrap();
     let pubkey_self = sys.wg_pubkey(&privkey).unwrap();
@@ -41,9 +50,9 @@ fn wireguard_mesh_configures_interface_and_peers() {
             nat: false,
         },
     ];
+    mesh.ensure(&sys).unwrap();
     mesh.apply(&sys, &peers, &[]).unwrap();
     let configured = sys.wg_peers(mesh::INTERFACE).unwrap();
     assert_eq!(configured.len(), 1);
     assert_eq!(configured[0].public_key, other_pub);
-    let _ = sys.interface_destroy(mesh::INTERFACE);
 }
