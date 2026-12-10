@@ -268,7 +268,7 @@ enum Command {
         node_name: Option<String>,
         /// Join as a witness (docs/HA.md), with a manager token: it votes
         /// in the managers' quorum but runs no tasks and never leads, so a
-        /// small machine (no ZFS, no pf) makes two managers three.
+        /// small machine (no ZFS, no nftables) makes two managers three.
         #[arg(long)]
         witness: bool,
     },
@@ -491,8 +491,8 @@ enum Command {
         #[command(subcommand)]
         command: StackCommand,
     },
-    /// Ready-to-deploy applications from the daemonless catalog (FreeBSD
-    /// images, read from the catalog when asked, nothing of it kept):
+    /// Ready-to-deploy applications from a Legion app catalog (read from
+    /// the catalog when asked, nothing of it kept):
     /// listed, shown with what they ask for, deployed as a stack.
     App {
         #[command(subcommand)]
@@ -545,8 +545,8 @@ enum Command {
         #[arg(short, long)]
         namespace: Option<String>,
     },
-    /// Pause a service: its tasks stay where they are, frozen (a jail's
-    /// processes stopped, a VM's virtual CPUs held), out of its endpoints
+    /// Pause a service: its tasks stay where they are, frozen via cgroups v2
+    /// (`crun pause`), out of its endpoints
     /// and their probes held, until `legion resume`.
     Pause {
         service: String,
@@ -654,7 +654,7 @@ enum Command {
         namespace: Option<String>,
     },
     /// The connections a namespace's tasks open or answer, as the nodes'
-    /// pf keeps them: those open, or closed in about the last minute and a
+    /// conntrack tables track them: those open, or closed in about the last minute and a
     /// half, by what opened them, what answered, the port and how it was
     /// sent (`service`: to the service's address; `published`: to a port a
     /// node publishes). `(other namespaces)` stands for the tasks of every
@@ -698,8 +698,8 @@ enum Command {
         output: cli::Format,
     },
     /// A namespace's load balancer addresses and which node holds each:
-    /// the nodes that may, by CARP skew (the lowest meant to be master),
-    /// each with the CARP state it last reported.
+    /// the candidate nodes by failover priority (lowest priority wins),
+    /// each with the floating VIP state it last reported.
     #[command(name = "load-balancers", alias = "lb")]
     LoadBalancers {
         #[arg(short, long)]

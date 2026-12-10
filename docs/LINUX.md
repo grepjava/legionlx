@@ -95,10 +95,21 @@ sudo legion join-token manager
 sudo legion join-token worker
 ```
 
-On additional nodes (with `legion.service` running):
+To use the `legion` CLI as a non-root user (including `legion console login`),
+copy `/var/lib/legion/admin.pem` to `~/.config/legion/admin.pem` (mode `0600`)
+and register a local context:
 
 ```sh
-sudo legion join <manager-ip>:7470 --token <token>
+mkdir -p ~/.config/legion
+sudo install -m 0600 -o "$USER" -g "$USER" /var/lib/legion/admin.pem ~/.config/legion/admin.pem
+legion context add local --server 127.0.0.1:7470 --identity ~/.config/legion/admin.pem --use
+```
+
+On additional nodes (before starting `legion.service` on the joining node):
+
+```sh
+sudo legion join <token> --manager <manager-ip>:7470
+sudo systemctl enable --now legion.service
 ```
 
 Manager-only nodes that do not run workloads can start with `--no-agent` (no

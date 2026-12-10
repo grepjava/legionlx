@@ -191,7 +191,7 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         sysv: Vec<String>,
 
-        /// Additional raw jail(8) parameters (KEY=VALUE)
+        /// Additional runtime parameters (KEY=VALUE)
         #[arg(long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
 
@@ -528,7 +528,7 @@ pub enum Commands {
 
     /// Stop a running container
     Stop {
-        /// Seconds to wait before killing the jail
+        /// Seconds to wait before killing the container
         #[arg(short = 't', long)]
         time: Option<u64>,
 
@@ -645,7 +645,7 @@ fn is_root() -> bool {
 #[cfg(unix)]
 fn require_root(what: &str) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
-        bail!("`legion local {what}` needs root to manage jails; run it with sudo or doas");
+        bail!("`legion local {what}` needs root to manage containers; run it with sudo");
     }
     Ok(())
 }
@@ -1088,7 +1088,7 @@ pub struct BuildArgs {
     #[arg(long = "ssh", value_name = "ID[=SOCKET]")]
     pub ssh: Vec<String>,
 
-    /// A jail(8) parameter for `RUN` steps (KEY=VALUE)
+    /// Additional runtime parameter for `RUN` steps (KEY=VALUE)
     #[arg(long = "param", value_name = "KEY=VALUE")]
     pub params: Vec<String>,
 

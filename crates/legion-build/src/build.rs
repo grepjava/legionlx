@@ -23,7 +23,7 @@ use crate::{Error, Reference, users};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
 pub enum BuildBackend {
-    /// Self-contained Rust builder using FreeBSD jails and OCI layer diffing.
+    /// Self-contained Rust builder using crun/runc containers and OCI layer diffing.
     #[default]
     Native,
     /// Delegate image construction to `buildah bud --network host`, then import.
