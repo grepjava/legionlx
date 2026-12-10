@@ -8,7 +8,7 @@
 %endif
 
 Name:           legion
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Single-binary container orchestrator for Linux (crun, nftables, OpenZFS)
 
@@ -98,5 +98,8 @@ install -d -m 0755 %{buildroot}%{_sharedstatedir}/legion
 %dir %{_sharedstatedir}/legion
 
 %changelog
+* Thu Dec 10 2026 Legion Maintainers - 0.4.0-1
+- Release 0.4.0: Linux-only Legion port (crun/runc, nftables, cgroups v2, WireGuard, OpenZFS), rebuilt Linux web console, and /var/lib/legion default paths
+
 * Wed Dec 09 2026 Legion Maintainers - 0.3.0-1
 - Initial Linux RPM packaging (crun, nftables, cgroups v2, WireGuard, OpenZFS)
