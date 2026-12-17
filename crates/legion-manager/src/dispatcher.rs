@@ -1908,13 +1908,24 @@ impl Dispatcher for DispatcherService {
             Ok(Some(legion_pki::Role::Manager)) => "manager".to_owned(),
             _ => String::new(),
         };
-        // The scrubs its Node schedules, which its agent starts.
-        let scrub_every_days = self
+        // The scrubs its Node schedules or requests on demand, which its agent starts.
+        let node_obj = self
             .get(&ObjectKey::new(Kind::Node, "", &node))
             .ok()
-            .flatten()
+            .flatten();
+        let scrub_every_days = node_obj
+            .as_ref()
             .and_then(|n| n.spec["scrubEveryDays"].as_u64())
             .unwrap_or(0) as u32;
+        let scrub_requests: HashMap<String, i64> = node_obj
+            .as_ref()
+            .and_then(|n| n.spec["scrubRequests"].as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let registry_address = crate::registry::canonical_address(self.store())
             .or_else(|| self.api.registry.as_ref().map(|r| r.address.clone()))
             .unwrap_or_default();
@@ -1932,6 +1943,7 @@ impl Dispatcher for DispatcherService {
             scrub_every_days,
             registry_address,
             rename_to,
+            scrub_requests,
         }))
     }
 

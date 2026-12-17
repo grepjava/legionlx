@@ -1917,6 +1917,22 @@ fn node_keys_schedule_scrubs_and_take_pool_errors_as_seen() {
         typed(&mut v, &m, "c0\n"),
         run(&["node", "scrub", "n1", "--never"])
     );
+    // Scrub now asks first and targets only healthy idle pools.
+    assert_eq!(typed(&mut v, &m, "n"), None);
+    match &v.prompt {
+        Some(view::Prompt::Confirm(_, ask)) => {
+            assert!(ask.contains("n1") && ask.contains("zroot"), "{ask}");
+            assert!(
+                !ask.contains("tank"),
+                "degraded/scanning pool skipped: {ask}"
+            );
+        }
+        p => panic!("{p:?}"),
+    }
+    assert_eq!(
+        typed(&mut v, &m, "y"),
+        run(&["node", "scrub", "n1", "--now"])
+    );
     // Asked first, then taken.
     assert_eq!(typed(&mut v, &m, "X"), None);
     match &v.prompt {
@@ -1924,9 +1940,17 @@ fn node_keys_schedule_scrubs_and_take_pool_errors_as_seen() {
         p => panic!("{p:?}"),
     }
     assert_eq!(typed(&mut v, &m, "y"), run(&["node", "errors-seen", "n1"]));
-    // A node without errors has none to take.
+    // A node without errors has none to take, and without pools has none to scrub.
     v.notice = None;
-    assert_eq!(typed(&mut v, &m, "↓X"), None);
+    assert_eq!(typed(&mut v, &m, "↓n"), None);
+    assert!(v.prompt.is_none());
+    assert!(
+        v.notice.as_deref().unwrap().contains("no ZFS pools"),
+        "{:?}",
+        v.notice
+    );
+    v.notice = None;
+    assert_eq!(typed(&mut v, &m, "X"), None);
     assert!(v.prompt.is_none());
     assert!(
         v.notice.as_deref().unwrap().contains("no errors"),

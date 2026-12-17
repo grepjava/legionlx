@@ -167,6 +167,12 @@ pub trait Control: Send + Sync + 'static {
         None
     }
 
+    /// One-shot scrub requests (`pool -> requested_ms`, `""` for every healthy
+    /// pool), as the last heartbeat's answer gave them.
+    fn scrub_requests(&self) -> std::collections::BTreeMap<String, i64> {
+        std::collections::BTreeMap::new()
+    }
+
     /// Heartbeat periods the leader lets a node be silent before it marks
     /// it down, as the last heartbeat's answer said.
     fn down_after_heartbeats(&self) -> u32 {
@@ -369,6 +375,9 @@ pub struct GrpcControl {
     /// Days between scrubs, as the last heartbeat's answer gave them; 0
     /// for none.
     scrub_days: Arc<std::sync::atomic::AtomicU32>,
+    /// One-shot scrub requests (`pool -> requested_ms`) from the last
+    /// heartbeat's answer.
+    scrub_reqs: Arc<Mutex<std::collections::BTreeMap<String, i64>>>,
     /// Periods the leader lets a node be silent, as the last heartbeat's
     /// answer said.
     down_after: Arc<std::sync::atomic::AtomicU32>,
@@ -431,6 +440,7 @@ impl GrpcControl {
             rename_to: Arc::new(watch::channel(String::new()).0),
             registry: Arc::new(watch::channel(String::new()).0),
             scrub_days: Arc::default(),
+            scrub_reqs: Arc::default(),
             down_after: Arc::new(std::sync::atomic::AtomicU32::new(
                 legion_api::node::DOWN_AFTER_HEARTBEATS_BEFORE,
             )),
@@ -1160,6 +1170,7 @@ impl Control for GrpcControl {
         }
         self.scrub_days
             .store(resp.scrub_every_days, std::sync::atomic::Ordering::Relaxed);
+        *self.scrub_reqs.lock().unwrap() = resp.scrub_requests.into_iter().collect();
         // A manager from before says nothing, and counted 8.
         let down_after = match resp.down_after_heartbeats {
             0 => legion_api::node::DOWN_AFTER_HEARTBEATS_BEFORE,
@@ -1172,6 +1183,10 @@ impl Control for GrpcControl {
 
     fn scrub_every_days(&self) -> Option<u32> {
         Some(self.scrub_days.load(std::sync::atomic::Ordering::Relaxed)).filter(|d| *d > 0)
+    }
+
+    fn scrub_requests(&self) -> std::collections::BTreeMap<String, i64> {
+        self.scrub_reqs.lock().unwrap().clone()
     }
 
     fn down_after_heartbeats(&self) -> u32 {

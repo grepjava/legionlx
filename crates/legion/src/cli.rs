@@ -1281,20 +1281,53 @@ pub async fn run(server: &str, identity: &Path, command: Command) -> anyhow::Res
                     node,
                     every,
                     never: _,
+                    now,
+                    pool,
                 },
         } => {
             let r#ref = ObjectRef {
                 kind: Kind::Node.to_string(),
                 namespace: String::new(),
-                name: node,
+                name: node.clone(),
             };
-            let said = every.map_or("no scheduled scrubs".to_owned(), |d| {
-                format!("its pools scrubbed every {d} days")
-            });
-            let value = every.map_or(serde_json::Value::Null, Into::into);
-            match objects.set_spec(r#ref, "scrubEveryDays", value).await? {
-                (key, true) => println!("{key}: {said}"),
-                (key, false) => println!("{key} already has {said}"),
+            if now {
+                let obj = Object::try_from(objects.get(r#ref.clone()).await?.into_inner())
+                    .map_err(|e| anyhow::anyhow!("node {node}: {e}"))?;
+                let mut spec: legion_api::node::NodeSpec =
+                    serde_json::from_value(obj.spec).unwrap_or_default();
+                let st: legion_api::node::NodeStatus =
+                    serde_json::from_value(obj.status).unwrap_or_default();
+                if let Some(ref p) = pool
+                    && !st.pools.is_empty()
+                    && !st.pools.iter().any(|x| &x.name == p)
+                {
+                    let known: Vec<&str> = st.pools.iter().map(|x| x.name.as_str()).collect();
+                    anyhow::bail!(
+                        "node/{node} has no pool {p:?} (reported: {})",
+                        known.join(", ")
+                    );
+                }
+                let key = pool.clone().unwrap_or_default();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(1, |d| d.as_millis() as i64);
+                let prev = spec.scrub_requests.get(&key).copied().unwrap_or(0);
+                spec.scrub_requests.insert(key, now_ms.max(prev + 1));
+                let value = serde_json::to_value(&spec.scrub_requests)?;
+                let (obj_key, _) = objects.set_spec(r#ref, "scrubRequests", value).await?;
+                match pool {
+                    Some(p) => println!("{obj_key}: scrub requested for pool {p}"),
+                    None => println!("{obj_key}: scrub requested for all healthy pools"),
+                }
+            } else {
+                let said = every.map_or("no scheduled scrubs".to_owned(), |d| {
+                    format!("its pools scrubbed every {d} days")
+                });
+                let value = every.map_or(serde_json::Value::Null, Into::into);
+                match objects.set_spec(r#ref, "scrubEveryDays", value).await? {
+                    (key, true) => println!("{key}: {said}"),
+                    (key, false) => println!("{key} already has {said}"),
+                }
             }
         }
         Command::Node {

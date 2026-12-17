@@ -355,6 +355,7 @@ pub(super) fn actions(kind: Kind) -> &'static [(char, &'static str)] {
             ('a', "Activate"),
             ('L', "Label"),
             ('c', "Scrub schedule"),
+            ('n', "Scrub now"),
             ('X', "Pool errors seen"),
             ('I', "Images"),
             ('e', "Events"),
@@ -1461,6 +1462,29 @@ impl View {
                     ),
                     Then::Scrub { node: name },
                 );
+                return None;
+            }
+            ('n', Kind::Node) => {
+                let st: NodeStatus = status(o);
+                if st.pools.is_empty() {
+                    self.notice = Some(format!("Node {name} has no ZFS pools reported."));
+                    return None;
+                }
+                let ready: Vec<&str> = st
+                    .pools
+                    .iter()
+                    .filter(|p| p.healthy() && !p.scanning())
+                    .map(|p| p.name.as_str())
+                    .collect();
+                if ready.is_empty() {
+                    self.notice = Some(format!("Node {name} has no healthy idle pools to scrub."));
+                    return None;
+                }
+                let ask = format!(
+                    "Start a ZFS scrub on node {name} ({}) now?",
+                    ready.join(", ")
+                );
+                self.confirm(run(&["node", "scrub", &name, "--now"]), ask);
                 return None;
             }
             ('X', Kind::Node) => {

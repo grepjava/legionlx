@@ -64,6 +64,14 @@ pub struct NodeSpec {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub pool_errors_seen: std::collections::BTreeMap<String, u64>,
+    /// One-shot scrub requests per pool (`pool -> epoch ms` when requested),
+    /// or `""` for every healthy pool on the node (`legion node scrub --now`).
+    #[serde(
+        default,
+        rename = "scrubRequests",
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub scrub_requests: std::collections::BTreeMap<String, i64>,
 }
 
 impl NodeSpec {
@@ -100,6 +108,26 @@ impl Spec for NodeSpec {
                 field("", "scrubEveryDays"),
                 "at least 1, or unset for no scrubs",
             ));
+        }
+        for (pool, &at) in &self.scrub_requests {
+            let valid_pool = pool.is_empty()
+                || (pool.len() <= 255
+                    && !pool.starts_with('-')
+                    && pool
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_.-:".contains(c)));
+            if !valid_pool {
+                return Err(Invalid::new(
+                    field("", "scrubRequests"),
+                    "pool name must be empty (all pools) or a valid ZFS pool name",
+                ));
+            }
+            if at <= 0 {
+                return Err(Invalid::new(
+                    field("", "scrubRequests"),
+                    "request timestamp must be positive epoch milliseconds",
+                ));
+            }
         }
         for (i, t) in self.taints.iter().enumerate() {
             if t.key.is_empty() {
@@ -290,6 +318,14 @@ impl Pool {
             .as_ref()
             .filter(|s| s.function == "scrub" && s.state == "finished")
             .and_then(|s| s.end_ms)
+    }
+
+    /// When its last scrub started (or ended, if start time was omitted).
+    pub fn scrub_started_ms(&self) -> Option<i64> {
+        self.scan
+            .as_ref()
+            .filter(|s| s.function == "scrub")
+            .and_then(|s| s.start_ms.or(s.end_ms))
     }
 
     /// Whether a scrub or resilver runs now.

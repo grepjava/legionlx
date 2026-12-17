@@ -1863,8 +1863,8 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("d p a", "node: drain (asked), pause, activate"),
             ("L", "node: set or remove a label"),
             (
-                "c X",
-                "node: scrub its pools every N days; take its pool errors as seen (asked)",
+                "c n X",
+                "node: scrub schedule, scrub now (asked), pool errors seen (asked)",
             ),
             (
                 "s r R o",

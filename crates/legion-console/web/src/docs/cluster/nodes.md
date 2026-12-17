@@ -144,9 +144,11 @@ To remove a taint, select **×** beside it and confirm.
 
 When a pool's error counts rise, the `pool-errors` alert is raised. Once you have dealt with the cause, select **Take errors as seen** and confirm. Only more errors raise the alert again.
 
-### How to schedule scrubs
+### How to scrub pools now or on a schedule
 
-Type a number of days in **Scrub every** and select **Set**. The node's agent scrubs its pools that often. Empty it and select **Set** for no scheduled scrubs. A pool unscrubbed longer than its schedule (35 days when none is set) raises `scrub-overdue`.
+Select **Scrub now** on a pool row (or **Scrub all now** below the table) to start an immediate ZFS scrub on healthy idle pools.
+
+To scrub on a recurring schedule, type a number of days in **Scrub every** and select **Set**. The node's agent scrubs its pools that often. Empty it and select **Set** for no scheduled scrubs. A pool unscrubbed longer than its schedule (35 days when none is set) raises `scrub-overdue`.
 
 ### How to remove a node
 

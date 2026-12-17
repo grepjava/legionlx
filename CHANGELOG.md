@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **On-demand ZFS pool scrubs ("Scrub now") across CLI, TUI, and Web Console.** Added `Node.spec.scrubRequests` (carried over `HeartbeatResponse.scrub_requests`) so operators can trigger immediate scrubs without changing the recurring schedule: `legion node scrub <node> --now [--pool <pool>]`, key **`n`** (*Scrub now*) on a Node in `legion top`, and per-pool **Scrub now** + **Scrub all now** buttons on a node's **Host** tab in the Web Console. Agents run `zpool scrub` on healthy idle pools whose last scrub started before the request timestamp.
+
 ## 0.4.0 (2026-12-10)
 
 - **Native Linux port (`legionlx`).** Replaced FreeBSD jails, `pf`, `rctl`, `CARP`, `bhyve`, and Linuxulator with native Linux `crun`/`runc` (`legion-crun`) with container supervision and crash adoption, cgroups v2 resource limits and accounting, `legion0` bridge + `veth` + `nftables` (`table inet legion`) + `conntrack` + WireGuard mesh + leader-announced `/32` VIPs, OpenZFS storage and Linux NFS/iSCSI exports, Linux `dpkg`/`apk`/`rpm` image package inventory, rebuilt Linux-branded web console (`crates/legion-console/dist/`), Linux `/var/lib/legion` and `/run/legion` default state paths, systemd unit, and `.deb`/`.rpm`/`.tar.xz` packaging (qualified on Linux 7.3 + OpenZFS 2.4.4 with `crun` and `runc`).

@@ -4044,6 +4044,13 @@ fn keep_markers(current: &Object, desired: &mut Object) {
                 }
             }
         }
+        Kind::Node => {
+            if let Some(kept) = current.spec.get("scrubRequests")
+                && let Some(obj) = desired.spec.as_object_mut()
+            {
+                obj.entry("scrubRequests").or_insert_with(|| kept.clone());
+            }
+        }
         Kind::GitRepo => {
             if let Some(kept) = current.spec.get("syncRequestedAt")
                 && let Some(obj) = desired.spec.as_object_mut()

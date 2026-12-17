@@ -37,6 +37,7 @@
     | undefined);
   const pools = $derived((node.status?.pools ?? []) as Pool[]);
   const seen = $derived((node.spec?.poolErrorsSeen ?? {}) as Record<string, number>);
+  const scrubRequests = $derived((node.spec?.scrubRequests ?? {}) as Record<string, number>);
   const why = $derived(cannotWrite(''));
 
   // The load moves every second: asked for with the usage, not stored.
@@ -68,6 +69,7 @@
     return t('never');
   };
   const unseen = $derived(pools.filter((p) => errors(p) > (seen[p.name] ?? 0)));
+  const scrubbable = $derived(pools.filter((p) => p.state === 'ONLINE' && p.scan?.state !== 'scanning'));
 
   let busy = $state(false);
   async function takeAsSeen() {
@@ -106,6 +108,34 @@
           : value
             ? t('{node}: its pools scrubbed every {n} days', { node: name, n: value })
             : t('{node}: no scheduled scrubs', { node: name })
+      );
+    } catch (e) {
+      toast((e as Error).message, true);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function scrubNow(pool?: string) {
+    const prompt = pool
+      ? t('Start a scrub on pool {pool} on {node}?', { pool, node: name })
+      : t('Start a scrub on {pools} on {node}?', {
+          pools: scrubbable.map((p) => p.name).join(', '),
+          node: name
+        });
+    if (!(await ask(prompt, { action: t('Scrub now') }))) return;
+    const key = pool ?? '';
+    const next = {
+      ...scrubRequests,
+      [key]: Math.max(Date.now(), (scrubRequests[key] ?? 0) + 1)
+    };
+    busy = true;
+    try {
+      await busyWhile(() => api.set('Node', '', name, 'scrubRequests', next));
+      toast(
+        pool
+          ? t('{node}: scrub requested for {pool}', { node: name, pool })
+          : t('{node}: scrub requested for all healthy pools', { node: name })
       );
     } catch (e) {
       toast((e as Error).message, true);
@@ -204,11 +234,13 @@
         <th scope="col">{t('Used')}</th>
         <th scope="col">{t('Errors')}</th>
         <th scope="col">{t('Last scrub')}</th>
+        <th scope="col"></th>
       </tr>
     </thead>
     <tbody>
       {#each pools as p (p.name)}
         {@const n = pct(p)}
+        {@const canScrub = p.state === 'ONLINE' && p.scan?.state !== 'scanning'}
         <tr>
           <td class="mono">{p.name}</td>
           <td><span class="state {health(p.state)}">{p.state}</span></td>
@@ -235,11 +267,25 @@
             {/if}
           </td>
           <td>{scanned(p)}</td>
+          <td>
+            <button
+              type="button"
+              disabled={!!why || busy || !canScrub}
+              title={why ?? (canScrub ? t('Start a scrub on {pool} now', { pool: p.name }) : t('Only healthy idle pools can be scrubbed'))}
+              onclick={() => scrubNow(p.name)}>{t('Scrub now')}</button
+            >
+          </td>
         </tr>
       {/each}
     </tbody>
   </table>
   <div class="actions">
+    <button
+      type="button"
+      disabled={!!why || busy || !scrubbable.length}
+      title={why ?? (scrubbable.length ? t('Start a scrub on all healthy idle pools now') : t('No healthy idle pools to scrub'))}
+      onclick={() => scrubNow()}>{t('Scrub all now')}</button
+    >
     <button type="button" disabled={!!why || busy || !unseen.length}
       title={why ?? (unseen.length ? t('Only more errors raise pool-errors again') : t('No errors beyond those taken as seen'))}
       onclick={takeAsSeen}>{t('Take errors as seen')}</button

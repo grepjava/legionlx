@@ -158,6 +158,37 @@ pub fn due(pools: &[Pool], days: u32, now_ms: i64) -> Vec<String> {
         .collect()
 }
 
+/// The pools with an unfulfilled on-demand scrub request in `requests`
+/// (`pool -> requested_ms`, with `""` applying to every healthy pool):
+/// healthy, not scanning, and last scrub started more than 1 s before the
+/// request (covering OpenZFS's whole-second `start_time` resolution).
+pub fn requested(
+    pools: &[Pool],
+    requests: &std::collections::BTreeMap<String, i64>,
+) -> Vec<(String, i64)> {
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    let all = requests.get("").copied().filter(|&t| t > 0);
+    pools
+        .iter()
+        .filter(|p| p.healthy() && !p.scanning())
+        .filter_map(|p| {
+            let specific = requests.get(&p.name).copied().filter(|&t| t > 0);
+            let req_ms = match (all, specific) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            let needed = p
+                .scrub_started_ms()
+                .is_none_or(|t| t < req_ms.saturating_sub(1_000));
+            needed.then(|| (p.name.clone(), req_ms))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +268,30 @@ mod tests {
         let mut running = p.clone();
         running[1].scan.as_mut().unwrap().state = "scanning".into();
         assert_eq!(due(&running, 30, scrubbed + 31 * day), Vec::<String>::new());
+    }
+
+    #[test]
+    fn on_demand_scrub_respects_health_scan_and_timestamps() {
+        use std::collections::BTreeMap;
+        let p = pools(STATUS);
+        let started = 1_794_226_684_000i64;
+        // Request older than (or within same second of) last scrub start is ignored.
+        assert!(requested(&p, &BTreeMap::from([("".into(), started)])).is_empty());
+        assert!(requested(&p, &BTreeMap::from([("zroot".into(), started + 999)])).is_empty());
+        // Request after last scrub selects healthy zroot, skips degraded tank.
+        assert_eq!(
+            requested(&p, &BTreeMap::from([("".into(), started + 5_000)])),
+            vec![("zroot".to_owned(), started + 5_000)]
+        );
+        // Specific pool name only selects that pool.
+        assert!(requested(&p, &BTreeMap::from([("other".into(), started + 5_000)])).is_empty());
+        assert_eq!(
+            requested(&p, &BTreeMap::from([("zroot".into(), started + 5_000)])),
+            vec![("zroot".to_owned(), started + 5_000)]
+        );
+        // Already scanning pool is skipped.
+        let mut running = p.clone();
+        running[1].scan.as_mut().unwrap().state = "scanning".into();
+        assert!(requested(&running, &BTreeMap::from([("".into(), started + 5_000)])).is_empty());
     }
 }

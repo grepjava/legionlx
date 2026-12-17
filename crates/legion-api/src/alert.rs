@@ -588,7 +588,7 @@ pub fn alerts(i: &Inputs) -> Vec<Alert> {
                     Severity::Warning,
                     format!(
                         "pool {} on {node} was {late}, meant to be within {}: a scrub finds bad \
-                         blocks while the copies to repair them are there (zpool scrub {})",
+                         blocks while the copies to repair them are there (legion node scrub {node} --now --pool {})",
                         pool.name,
                         crate::clock::span(p.scrub_due),
                         pool.name

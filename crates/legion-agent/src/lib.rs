@@ -1367,16 +1367,46 @@ const SCRUB_RETRY: Duration = Duration::from_secs(3600);
 
 /// Reads the host and its pools every [`HOST_READ`] for the next heartbeat
 /// to carry (the leader writes only a change), and starts the scrubs the
-/// Node schedules.
+/// Node schedules or requests on demand.
 async fn host_reads<C: Control>(sys: Arc<dyn Sys>, control: Arc<C>, hosted: Hosted) {
     let mut tried: std::collections::HashMap<String, tokio::time::Instant> = Default::default();
+    let mut handled: std::collections::HashMap<String, i64> = Default::default();
     loop {
         let report = task::blocking(&sys, |sys| host::read(sys)).await;
+        let mut started: std::collections::HashSet<String> = Default::default();
+        for (pool, req_ms) in host::requested(&report.pools, &control.scrub_requests()) {
+            if handled.get(&pool).is_some_and(|&h| h >= req_ms) {
+                continue;
+            }
+            if tried.get(&pool).is_some_and(|t| t.elapsed() < SCRUB_RETRY) {
+                continue;
+            }
+            let p = pool.clone();
+            match task::blocking(&sys, move |sys| {
+                sys.run_program("zpool", &["scrub", &p], "")
+            })
+            .await
+            {
+                Ok(_) => {
+                    tried.remove(&pool);
+                    handled.insert(pool.clone(), req_ms);
+                    started.insert(pool.clone());
+                    tracing::info!(%pool, req_ms, "scrub started on demand");
+                }
+                Err(e) => {
+                    tried.insert(pool.clone(), tokio::time::Instant::now());
+                    tracing::warn!(%pool, "starting an on-demand scrub: {e}");
+                }
+            }
+        }
         if let Some(days) = control.scrub_every_days() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as i64);
             for pool in host::due(&report.pools, days, now) {
+                if started.contains(&pool) {
+                    continue;
+                }
                 if tried.get(&pool).is_some_and(|t| t.elapsed() < SCRUB_RETRY) {
                     continue;
                 }

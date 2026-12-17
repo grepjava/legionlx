@@ -335,6 +335,9 @@ message HeartbeatResponse {
   string registry_address = 8;
   // New node name when the node is asked to rename in place; empty otherwise.
   string rename_to = 9;
+  // One-shot scrub requests from Node.spec.scrubRequests: pool name (or ""
+  // for every healthy pool) -> epoch ms when requested.
+  map<string, int64> scrub_requests = 10;
 }
 
 message RenameWorkerRequest {

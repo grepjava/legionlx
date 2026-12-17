@@ -1082,14 +1082,26 @@ pub enum NodeCommand {
     /// raised again only for more. Clear them on the host with `zpool
     /// clear` once dealt with, and this starts over from none.
     ErrorsSeen { node: String },
-    /// Have NODE's agent scrub its pools every DAYS days, and hold them to
-    /// it (`scrub-overdue`); --never stops it.
+    /// Schedule scrubs of NODE's pools (`--every DAYS` / `--never`), or start
+    /// a scrub now (`--now`, optionally for one `--pool`).
     Scrub {
         node: String,
-        #[arg(long, value_name = "DAYS", required_unless_present = "never", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(
+            long,
+            value_name = "DAYS",
+            conflicts_with_all = ["never", "now"],
+            required_unless_present_any = ["never", "now"],
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         every: Option<u32>,
-        #[arg(long, conflicts_with = "every")]
+        #[arg(long, conflicts_with_all = ["every", "now"])]
         never: bool,
+        /// Start a scrub on NODE's healthy pools now (or just --pool).
+        #[arg(long, conflicts_with_all = ["every", "never"])]
+        now: bool,
+        /// Limit --now to a single ZFS pool name.
+        #[arg(long, value_name = "POOL", requires = "now")]
+        pool: Option<String>,
     },
 }
 
