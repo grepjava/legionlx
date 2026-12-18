@@ -1,7 +1,7 @@
 # Changelog
 
 What changed in each version of Legion, newest first. Each release's notes on
-GitHub ([releases](https://github.com/grepjava/legion/releases)) also say how it
+GitHub ([releases](https://github.com/grepjava/legionlx/releases)) also say how it
 was qualified and how to install it. Versions tagged without a GitHub release
 are listed, with the release whose notes cover them.
 
@@ -9,7 +9,13 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+## 0.4.2 (2026-12-18)
+
+Aligned with Legion 0.4.2 (same protocol 11; drop-in upgrade in any order; 0.4.1 on upstream FreeBSD Legion was a `pf`-only fix).
+
 - **On-demand ZFS pool scrubs ("Scrub now") across CLI, TUI, and Web Console.** Added `Node.spec.scrubRequests` (carried over `HeartbeatResponse.scrub_requests`) so operators can trigger immediate scrubs without changing the recurring schedule: `legion node scrub <node> --now [--pool <pool>]`, key **`n`** (*Scrub now*) on a Node in `legion top`, and per-pool **Scrub now** + **Scrub all now** buttons on a node's **Host** tab in the Web Console. Agents run `zpool scrub` on healthy idle pools whose last scrub started before the request timestamp.
+- **`--no-zfs` mode for running Legion on Linux without OpenZFS.** Added `--no-zfs` (`LEGION_NO_ZFS`, mutually exclusive with `--zfs-root`) to `legion daemon`, `legion doctor`, and `legion image load` (and automatically forwarded to default `legion local` builders). Under `--no-zfs`, nodes store OCI images (`<data-dir>/images`), container rootfs (`<data-dir>/containers`), and persistent local `Volume` data (`<data-dir>/volumes/<namespace>/<name>`) in plain host directories, advertise `Platform.noZfs`, and let the scheduler, replicator, and migrator cleanly keep ZFS-only workloads (`volumeMode: block`, `replica`, `snapshots`, `backup`, `update.snapshot`) and live ZFS send/receive moves off `--no-zfs` nodes.
+- **Linux-only CLI reference and install guide updates.** Updated `CLI.md`, `docs/LINUX.md`, `packaging/linux/legion.env.example`, and CLI help text for Linux-only workflows and `--no-zfs` operation.
 
 ## 0.4.0 (2026-12-10)
 
