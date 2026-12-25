@@ -275,7 +275,23 @@ pub async fn create(
         member.labels.insert(LABEL_POD.to_owned(), id);
     }
     match rt.create_for_run(&member).await {
-        Ok(made) => Ok(made),
+        Ok(made) => {
+            // Without it a container still runs, but finds no name.
+            match crate::dns::resolv_conf(spec.network) {
+                Some(text) => {
+                    if let Some(root) = rt.root(&made.0).await.ok().flatten()
+                        && let Err(e) = crate::dns::write(&root, &text)
+                    {
+                        tracing::warn!("{}: writing /etc/resolv.conf: {e}", spec.name);
+                    }
+                }
+                None if spec.network != Network::None => {
+                    tracing::warn!("{}: the host has no name server it can use", spec.name);
+                }
+                None => {}
+            }
+            Ok(made)
+        }
         Err(e) => {
             if let Some(p) = pod {
                 let _ = unplug(rt, sys, leases, &p).await;

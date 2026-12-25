@@ -2,6 +2,7 @@
 //! image store, bridge networking, registry auth, and host checks.
 
 pub mod auth;
+mod dns;
 pub mod doctor;
 pub mod migrate;
 pub mod net;

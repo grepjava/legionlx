@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **`legion local run` containers can resolve names.** A container whose image has no `/etc/resolv.conf` (or an empty one, or a link) now gets one: the host's on the host's network, and on the bridge the host's without loopback name servers, or systemd-resolved's upstream servers when the host has only its stub. Before, only build steps were lent the host's, and such a container found no names. An image's own file is kept, and `--network none` gets none.
+
 ## 0.4.2 (2026-12-18)
 
 Aligned with Legion 0.4.2 (same protocol 11; drop-in upgrade in any order; 0.4.1 on upstream FreeBSD Legion was a `pf`-only fix).

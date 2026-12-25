@@ -237,7 +237,19 @@ CMD [\"/bin/sh\", \"-c\", \"cat /built.txt; trap 'exit 0' TERM; while true; do s
         "exec output: {exec_out:?}"
     );
 
-    // 8. Stop and remove cleanly.
+    // 8. A container on the host's network has the host's name servers; one
+    // with no network has none.
+    let resolv = |network: &str| {
+        let script = "test ! -s /etc/resolv.conf || cat /etc/resolv.conf";
+        let args = ["run", "--rm", "--network", network, "localhost/mini:1"];
+        let args = [&args[..], &["/bin/sh", "-c", script]].concat();
+        ok(run_local(&state, &oci, &args), "run cat resolv.conf")
+    };
+    let host = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    assert_eq!(resolv("host").trim(), host.trim());
+    assert_eq!(resolv("none").trim(), "");
+
+    // 9. Stop and remove cleanly.
     ok(run_local(&state, &oci, &["stop", "demo"]), "stop demo");
     ok(run_local(&state, &oci, &["rm", "demo"]), "rm demo");
 }
