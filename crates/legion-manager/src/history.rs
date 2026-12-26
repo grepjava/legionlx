@@ -228,7 +228,7 @@ impl Archive {
                 if let Some(done) = bucket {
                     merged.push_back(mean(done));
                 }
-                merged.extend(s.points.drain(..));
+                merged.append(&mut s.points);
                 s.points = merged;
             }
             !s.points.is_empty()
