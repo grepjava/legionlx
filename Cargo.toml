@@ -25,7 +25,7 @@ legion-runtime = { path = "crates/legion-runtime" }
 legion-store = { path = "crates/legion-store" }
 legion-sys = { path = "crates/legion-sys" }
 
-age = { version = "0.11", default-features = false, features = ["armor"] }
+age = { version = "0.12", default-features = false, features = ["armor"] }
 anyhow = "1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
 base64 = "0.22"
