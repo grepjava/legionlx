@@ -394,6 +394,8 @@ pub struct CaAdvice {
 
 struct Conn {
     managers: Vec<String>,
+    /// `managers` stays as given ([`GrpcControl::keep_managers`]).
+    keep: bool,
     at: usize,
     /// The manager the agent started with: on a manager node its own, on a
     /// worker the first it was given. After a failover the agent goes back
@@ -430,6 +432,7 @@ impl GrpcControl {
                 home: managers[0].clone(),
                 home_tried: None,
                 managers,
+                keep: false,
                 at: 0,
                 generation: 0,
                 channel,
@@ -445,6 +448,13 @@ impl GrpcControl {
                 legion_api::node::DOWN_AFTER_HEARTBEATS_BEFORE,
             )),
         })
+    }
+
+    /// Keeps to the managers it was given, whatever addresses heartbeats
+    /// list: for a test whose agent must reach them one way only.
+    pub fn keep_managers(self) -> Self {
+        self.conn.lock().unwrap().keep = true;
+        self
     }
 
     /// The role heartbeats ask this node to take: "manager" for a worker
@@ -557,6 +567,9 @@ impl GrpcControl {
         managers.sort();
         managers.dedup();
         let mut conn = self.conn.lock().unwrap();
+        if conn.keep {
+            return;
+        }
         let current = conn.managers[conn.at].clone();
         match managers.iter().position(|m| *m == current) {
             Some(at) => {
