@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **Images no longer depend on the builder's umask.** Directories that `legion build` makes itself (for `WORKDIR` and `COPY`/`ADD` destinations, and those an archive or a layer only implies) are 0755 under any umask, as BuildKit's are; under 002 they were 0775, and under 077 only their owner could enter them. Containers and `RUN` steps are given umask 022 explicitly, so `--oci-runtime runc` does not pass on the caller's. A build step already cached keeps the modes it was made with: rebuild with `--no-cache` to correct it.
+
 ## 0.4.2 (2026-12-18)
 
 Aligned with Legion 0.4.2 (same protocol 11; drop-in upgrade in any order; 0.4.1 on upstream FreeBSD Legion was a `pf`-only fix).

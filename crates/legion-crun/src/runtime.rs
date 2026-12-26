@@ -408,7 +408,7 @@ fn target(root: &Path, dest: &str, file: bool) -> Result<PathBuf> {
                 if last && file {
                     std::fs::File::create(&path).map_err(internal)?;
                 } else {
-                    std::fs::create_dir(&path).map_err(internal)?;
+                    legion_image::modes::make_dir(&path).map_err(internal)?;
                 }
             }
             Err(e) => return Err(internal(e)),

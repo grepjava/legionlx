@@ -798,7 +798,7 @@ impl Store {
                     layer::remove_tree(&part)?;
                     let made = match parent {
                         Some(p) => layer::copy_tree(&p, &part),
-                        None => std::fs::create_dir_all(&part).map_err(Error::from),
+                        None => crate::modes::make_dirs(&part).map_err(Error::from),
                     }
                     .and_then(|()| layer::apply(&tar, &part))
                     .and_then(|()| std::fs::rename(&part, &dst).map_err(Error::from));

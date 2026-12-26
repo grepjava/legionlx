@@ -566,7 +566,7 @@ fn work_dir_in(root: &Path, dir: &str) -> Result<PathBuf> {
             std::io::ErrorKind::InvalidInput,
             "not a directory",
         )),
-        None => std::fs::create_dir(path),
+        None => legion_image::modes::make_dir(path),
     })
     .map_err(|e| match e.kind() {
         std::io::ErrorKind::InvalidInput => api(400, format!("working directory {dir}: {e}")),
