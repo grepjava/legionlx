@@ -8,7 +8,7 @@
 %endif
 
 Name:           legion
-Version:        0.4.2
+Version:        0.4.3
 Release:        1%{?dist}
 Summary:        Single-binary container orchestrator for Linux (crun, nftables, OpenZFS)
 
@@ -98,6 +98,9 @@ install -d -m 0755 %{buildroot}%{_sharedstatedir}/legion
 %dir %{_sharedstatedir}/legion
 
 %changelog
+* Sun Dec 27 2026 Legion Maintainers - 0.4.3-1
+- Release 0.4.3: DNS in legion local run containers, images independent of the builder's umask, paused tasks not reported ready, and age 0.12
+
 * Fri Dec 18 2026 Legion Maintainers - 0.4.2-1
 - Release 0.4.2: on-demand ZFS pool scrub (Scrub now) across CLI/TUI/Web Console, --no-zfs plain-directory mode, and Linux CLI/docs updates
 
