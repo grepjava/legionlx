@@ -1395,8 +1395,13 @@ async fn a_paused_task_stays_paused_over_an_agent_restart() {
 
     h.stop_agent().await;
     h.start_agent();
-    // Adopted, not made again, and paused as before.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Adopted, not made again, and paused as before; at no time is it said
+    // to be ready, which would send it traffic.
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < until {
+        assert!(!h.status(&key).ready, "ready while paused");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     assert_eq!(h.rt.created(), created, "no container recreated");
     eventually("still paused", || {
         h.status(&key).paused && h.rt.paused("shop_web-1_app")
@@ -1411,6 +1416,25 @@ async fn a_paused_task_stays_paused_over_an_agent_restart() {
     })
     .await;
     eventually("ready again", || h.status(&key).ready).await;
+}
+
+/// A task made paused is not said to be ready before it is paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_made_paused_is_never_ready_first() {
+    let h = Harness::new().await;
+    h.rt.add_image("app:1");
+    let pod = r#"containers: [{ name: app, image: "app:1" }]"#;
+    let paused = serde_json::json!({ "job": false, "paused": true });
+    let key = h.task_with("shop", "web-1", pod, paused).await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < until {
+        assert!(!h.status(&key).ready, "ready while paused");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    eventually("paused", || h.status(&key).paused).await;
+
+    h.set_paused(&key, false).await;
+    eventually("ready", || h.status(&key).ready).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

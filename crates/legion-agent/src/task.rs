@@ -828,7 +828,8 @@ impl<R: Runtime, C: Control> Worker<R, C> {
             members,
             refused: None,
         };
-        self.ready = pod.ready();
+        // One to be paused is never said to be ready before it is.
+        self.ready = pod.ready() && !self.paused;
         self.note_started(&pod.infra).await;
         self.report(TaskState::Running, "").await;
         Ok(pod)
@@ -1086,7 +1087,8 @@ impl<R: Runtime, C: Control> Worker<R, C> {
                 }
             }
             // The agent before may have gone before saying it runs.
-            self.ready = pod.ready();
+            // One paused, or left frozen, is not ready until let go below.
+            self.ready = pod.ready() && !self.paused && !self.status.paused;
             let said = self.status.state == TaskState::Running;
             // Its jail's id too, which an agent before this one did not
             // report.
@@ -1359,6 +1361,7 @@ impl<R: Runtime, C: Control> Worker<R, C> {
                         tracing::warn!("letting {id} go again: {e}");
                     }
                 }
+                self.ready = pod.ready();
                 return self.report(TaskState::Running, why).await;
             }
             // Some may be left frozen: tried again on the next resync.
