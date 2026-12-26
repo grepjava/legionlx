@@ -50,13 +50,17 @@ jobs:
           cargo test -p legion-crun --test lifecycle --no-run
           cargo test -p legion --test local_crun --no-run
           cargo test -p legion --test vip --no-run
+      # cargo runs as the runner's user and only the tests as root: the image's
+      # sudo ignores -E, so a cargo under it finds no toolchain.
       - name: Run live Linux kernel & runtime tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env LEGION_VIP_LAB=/tmp/legion-vip-ci
         run: |
-          sudo -E env "PATH=$PATH" cargo test -p legion-sys --test live network_and_nft -- --ignored --nocapture
-          sudo -E env "PATH=$PATH" cargo test -p legion-net --test live -- --ignored --nocapture
-          sudo -E env "PATH=$PATH" cargo test -p legion-crun --test lifecycle real_crun_pod_member_lifecycle_exec_logs_and_stop -- --ignored --nocapture
-          sudo -E env "PATH=$PATH" cargo test -p legion --test local_crun -- --ignored --nocapture
-          sudo -E env "PATH=$PATH" LEGION_VIP_LAB=/tmp/legion-vip-ci cargo test -p legion --test vip -- --ignored --nocapture
+          cargo test -p legion-sys --test live network_and_nft -- --ignored --nocapture
+          cargo test -p legion-net --test live -- --ignored --nocapture
+          cargo test -p legion-crun --test lifecycle real_crun_pod_member_lifecycle_exec_logs_and_stop -- --ignored --nocapture
+          cargo test -p legion --test local_crun -- --ignored --nocapture
+          cargo test -p legion --test vip -- --ignored --nocapture
       - name: Smoke-test Linux tarball and .deb packaging
         run: |
           mkdir -p /tmp/legion-dist
