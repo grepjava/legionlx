@@ -312,6 +312,7 @@ fn extract_command(tar: &Path, root: &Path) -> Command {
         .arg("-C")
         .arg(root)
         .args(["--exclude", ".wh.*", "--exclude", "*/.wh.*"]);
+    crate::modes::standard_umask(&mut cmd);
     cmd
 }
 

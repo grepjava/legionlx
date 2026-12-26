@@ -206,6 +206,9 @@ pub fn build_exec_process(rec: &Record, argv: &[String], terminal: bool) -> Resu
     let mut user_obj = json!({
         "uid": user.uid,
         "gid": user.gid,
+        // Said, as not every runtime has a default: `runc` leaves it this
+        // process's, and what a build step makes would depend on it.
+        "umask": 0o022,
     });
     if !user.groups.is_empty() {
         user_obj["additionalGids"] = json!(user.groups);
@@ -473,6 +476,7 @@ mod tests {
         assert_eq!(spec["hostname"], "web");
         assert_eq!(spec["process"]["user"]["uid"], 1000);
         assert_eq!(spec["process"]["user"]["gid"], 1000);
+        assert_eq!(spec["process"]["user"]["umask"], 0o022);
         assert_eq!(spec["process"]["cwd"], "/app");
         assert_eq!(spec["process"]["rlimits"][0]["hard"], 4096);
         assert_eq!(spec["process"]["noNewPrivileges"], true);

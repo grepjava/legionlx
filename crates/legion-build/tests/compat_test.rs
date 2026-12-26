@@ -272,6 +272,12 @@ fn check(tool: &str, found: &[String]) -> Result<(), String> {
 
 #[tokio::test]
 async fn containerfiles_build_as_they_do_with_the_reference_builders() {
+    // Whoever builds, the image is the same. This is this file's only test,
+    // so no other runs under it.
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077)
+    };
     let mut names: Vec<String> = std::fs::read_dir(compat().join("cases"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

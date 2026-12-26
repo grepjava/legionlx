@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use clap::ValueEnum;
+use legion_image::modes::make_dirs;
 
 use crate::check::{CheckReport, check_containerfile, check_image};
 use crate::containerfile::{
@@ -293,7 +294,7 @@ pub async fn build(
         let mut wave = Vec::new();
         for (stage_def, _) in &ready {
             let stage_root = build_tmp.path().join(format!("stage-{}", stage_def.index));
-            std::fs::create_dir_all(&stage_root)?;
+            make_dirs(&stage_root)?;
             let dataset = stage_datasets
                 .as_ref()
                 .map(|(_, mine)| format!("{mine}/stage-{}", stage_def.index));
@@ -874,7 +875,7 @@ async fn execute_instruction(
                     made.push(d.to_path_buf());
                     d = d.parent().unwrap_or(&stage.root);
                 }
-                std::fs::create_dir_all(&dir)?;
+                make_dirs(&dir)?;
                 if let Some((uid, gid)) = owner {
                     // As `COPY --chown` does: a build not run by root keeps
                     // them its own.
@@ -1479,7 +1480,7 @@ impl RunMounts {
                 missing.push(d.to_path_buf());
                 d = d.parent().unwrap_or(root);
             }
-            std::fs::create_dir_all(&dir)?;
+            make_dirs(&dir)?;
             let sock = dir.join(name);
             let relay = if std::fs::symlink_metadata(&sock).is_ok() {
                 Err(Error::Build(format!(
@@ -2195,14 +2196,14 @@ fn apply_copy(
         || matched_sources.len() + extras.len() > 1;
     let place_file = |src: &Path, dst_base: &Path| -> Result<(), Error> {
         let final_dst = if dest_is_dir_hint || dst_base.is_dir() {
-            std::fs::create_dir_all(dst_base)?;
+            make_dirs(dst_base)?;
             dst_base.join(
                 src.file_name()
                     .ok_or_else(|| Error::Build(format!("line {line_no}: invalid source")))?,
             )
         } else {
             if let Some(parent) = dst_base.parent() {
-                std::fs::create_dir_all(parent)?;
+                make_dirs(parent)?;
             }
             dst_base.to_path_buf()
         };
@@ -2231,7 +2232,7 @@ fn apply_copy(
         {
             // tar finds the compression itself; the archive has no diff_id
             // to check.
-            std::fs::create_dir_all(&dst_base)?;
+            make_dirs(&dst_base)?;
             if chown_ids.is_none() && spec.chmod.is_none() {
                 unpack_archive(&archive, &dst_base)?;
             } else {
@@ -2261,7 +2262,7 @@ fn apply_copy(
         } else if spec.parents {
             let parent = kept.parent().map_or(dst_base.clone(), |p| dst_base.join(p));
             let parent = resolve_below(&stage.root, &parent, true)?;
-            std::fs::create_dir_all(&parent)?;
+            make_dirs(&parent)?;
             let name = kept
                 .file_name()
                 .ok_or_else(|| Error::Build(format!("line {line_no}: invalid source")))?;
@@ -2493,7 +2494,8 @@ fn unpack_archive(archive: &Path, dst: &Path) -> Result<(), Error> {
     } else if cfg!(target_os = "freebsd") {
         cmd.args(["-p", "--numeric-owner", "--fflags", "--xattrs"]);
     }
-    let out = cmd.arg("-f").arg(archive).arg("-C").arg(dst).output()?;
+    cmd.arg("-f").arg(archive).arg("-C").arg(dst);
+    let out = legion_image::modes::standard_umask(&mut cmd).output()?;
     if !out.status.success() {
         return Err(Error::Build(format!(
             "unpacking {}: {}",
@@ -2560,7 +2562,7 @@ impl Copier {
                     let Some(parent) = d.parent() else { break };
                     d = parent;
                 }
-                std::fs::create_dir_all(dst)?;
+                make_dirs(dst)?;
                 Ok(made)
             }
         }

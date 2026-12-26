@@ -287,12 +287,12 @@ impl Model {
             return;
         }
         let mut history: VecDeque<(f64, u64)> = past.totals.into();
-        history.extend(self.history.drain(..));
+        history.append(&mut self.history);
         let over = history.len().saturating_sub(HISTORY);
         history.drain(..over);
         self.history = history;
         let mut telemetry: VecDeque<_> = past.telemetry.into();
-        telemetry.extend(self.telemetry_history.drain(..));
+        telemetry.append(&mut self.telemetry_history);
         let over = telemetry.len().saturating_sub(HISTORY);
         telemetry.drain(..over);
         self.telemetry_history = telemetry;
