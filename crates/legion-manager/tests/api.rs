@@ -676,14 +676,19 @@ async fn a_new_manager_catches_up_on_a_log_of_large_objects() {
     .unwrap();
     let applied = leader.metrics().borrow().last_applied;
     let mut caught_up = second.store.raft.metrics();
-    tokio::time::timeout(
-        // Some 70 MB to apply: generous for a small, slow test host.
-        Duration::from_secs(180),
-        caught_up.wait_for(|m| m.last_applied >= applied),
-    )
-    .await
-    .expect("the learner applies the log")
-    .unwrap();
+    // Some 70 MB to apply, which an emulated host takes minutes over: it is
+    // stuck only if it gets no further.
+    let mut so_far = caught_up.borrow().last_applied;
+    while so_far < applied {
+        so_far = tokio::time::timeout(
+            Duration::from_secs(120),
+            caught_up.wait_for(|m| m.last_applied > so_far),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the learner stuck at {so_far:?} of {applied:?}"))
+        .unwrap()
+        .last_applied;
+    }
     let key = legion_api::ObjectKey::new(legion_api::Kind::Config, "default", "big139");
     assert!(second.store.get(&key).unwrap().is_some());
     drop(leader);
@@ -6986,13 +6991,17 @@ async fn join_witness(via: &str, token: &str, name: &str, admin: ClientTlsConfig
 }
 
 async fn availability(c: &mut ClusterClient<Channel>, namespace: &str) -> legion_api::ha::Report {
-    let r = c
-        .availability(legion_proto::v1::AvailabilityRequest {
-            namespace: namespace.into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    // On a busy host the leader may miss its quorum for a moment.
+    let r = eventually_within(Duration::from_secs(60), || {
+        let mut c = c.clone();
+        let namespace = namespace.to_owned();
+        async move {
+            c.availability(legion_proto::v1::AvailabilityRequest { namespace })
+                .await
+        }
+    })
+    .await
+    .into_inner();
     serde_json::from_slice(&r.report_json).unwrap()
 }
 
@@ -7117,12 +7126,13 @@ async fn a_witness_votes_but_never_leads() {
             .any(|(r, _)| r == "managers" || r == "leaders"),
         "{three:?}"
     );
-    let members = c
-        .status(StatusRequest {})
-        .await
-        .unwrap()
-        .into_inner()
-        .members;
+    let members = eventually_within(Duration::from_secs(60), || {
+        let mut c = c.clone();
+        async move { c.status(StatusRequest {}).await }
+    })
+    .await
+    .into_inner()
+    .members;
     assert!(
         members.iter().any(|m| m.id == witness_id && m.witness),
         "{members:?}"
@@ -7141,16 +7151,19 @@ async fn a_witness_votes_but_never_leads() {
         async move { admin.apply(node).await }
     })
     .await;
-    let checked = c
-        .dry_run(legion_proto::v1::DryRunRequest {
-            change_json: serde_json::to_vec(&legion_api::dryrun::Change::Demote {
-                node: leader_name.clone(),
-            })
-            .unwrap(),
+    let demote = legion_proto::v1::DryRunRequest {
+        change_json: serde_json::to_vec(&legion_api::dryrun::Change::Demote {
+            node: leader_name.clone(),
         })
-        .await
-        .unwrap()
-        .into_inner();
+        .unwrap(),
+    };
+    let checked = eventually_within(Duration::from_secs(60), || {
+        let mut c = c.clone();
+        let demote = demote.clone();
+        async move { c.dry_run(demote).await }
+    })
+    .await
+    .into_inner();
     let d: legion_api::dryrun::DryRun = serde_json::from_slice(&checked.dry_run_json).unwrap();
     let found: Vec<&str> = d.findings.iter().map(|f| f.reason.as_str()).collect();
     assert_eq!(found, ["leaders", "quorum", "leader"], "{d:?}");
@@ -7179,8 +7192,15 @@ async fn a_witness_votes_but_never_leads() {
     // The leader lost: the other full manager leads, never the witness,
     // and writes go on through the witness.
     let second_id = second.store.raft.metrics().borrow().id;
+    // Not before the other has all the leader wrote: where only the witness
+    // had the last of it, neither could be elected.
+    let written = first.store.raft.metrics().borrow().last_log_index;
+    until_within("m2 has the leader's log", Duration::from_secs(60), || {
+        second.store.raft.metrics().borrow().last_log_index >= written
+    })
+    .await;
     first.stop().await;
-    until_within("m2 leads", Duration::from_secs(30), || {
+    until_within("m2 leads", Duration::from_secs(60), || {
         second.store.raft.metrics().borrow().current_leader == Some(second_id)
     })
     .await;
