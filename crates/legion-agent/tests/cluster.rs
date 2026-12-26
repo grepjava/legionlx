@@ -239,7 +239,11 @@ impl Cluster {
             nat: false,
             relay: false,
         });
-        let control = GrpcControl::new(&node.name, vec![node.link.addr.clone()], None).unwrap();
+        // The manager's own address, which its heartbeats give, would take
+        // the agent round its link when that is cut.
+        let control = GrpcControl::new(&node.name, vec![node.link.addr.clone()], None)
+            .unwrap()
+            .keep_managers();
         let agent = Agent::new(
             config,
             node.rt.clone(),
