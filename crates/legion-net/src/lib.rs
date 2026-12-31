@@ -307,7 +307,8 @@ impl PodNetwork {
 
     /// Gives the pod in `netns` the address `ip`: a `veth` pair whose host end
     /// (named [`Self::host_interface`]`(id)`) joins the bridge and whose peer
-    /// moves into `netns` as `eth0`. Does nothing if the host end exists already.
+    /// moves into `netns` as `eth0`, with [`pod_ether`]'s Ethernet address.
+    /// Does nothing if the host end exists already.
     pub fn attach(&self, sys: &dyn Sys, id: &str, netns: &str, ip: Ipv4Addr) -> Result<(), Error> {
         let host = self.host_interface(id);
         if sys.interfaces(None)?.contains(&host) {
@@ -324,6 +325,7 @@ impl PodNetwork {
         sys.veth_create(&host, &peer)?;
         let result = (|| {
             self.join(sys, &host)?;
+            sys.interface_set_ether(&peer, &pod_ether(ip))?;
             sys.interface_move(&peer, netns)?;
             sys.interface_rename_in(Some(netns), &peer, POD_INTERFACE)?;
             sys.interface_configure(
@@ -381,6 +383,17 @@ impl PodNetwork {
         }
         Ok(())
     }
+}
+
+/// The Ethernet address of the pod with the address `ip`: locally
+/// administered, and always the same for that `ip`. A pod's address is soon
+/// given to another, and Linux, unlike FreeBSD, does not announce an address
+/// as it is assigned: with a random Ethernet address, the host and the other
+/// pods would go on sending to the old pod's until their neighbor entries
+/// expired, some 40 seconds.
+pub fn pod_ether(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    format!("0a:4c:{a:02x}:{b:02x}:{c:02x}:{d:02x}")
 }
 
 /// Host-side interface name for a pod: [`HOST_PREFIX`] and the last 12
@@ -503,6 +516,7 @@ mod tests {
         let b = sys.interface_in(Some("infra1"), POD_INTERFACE).unwrap();
         assert_eq!(b.config.addr.unwrap().to_string(), "10.200.3.2/24");
         assert_eq!(b.config.addr6.unwrap().to_string(), "fd00:10:200:3::2/64");
+        assert_eq!(b.ether.as_deref(), Some("0a:4c:0a:c8:03:02"));
         let routes = sys.routes(Some("infra1"));
         assert_eq!(routes[&Destination::Default], net.gateway());
         assert_eq!(routes[&Destination::Default6], net.gateway6());
@@ -534,6 +548,15 @@ mod tests {
         net.detach(&sys, "00000000000000aa").unwrap(); // gone: fine
         assert!(sys.interface_in(Some("infra1"), POD_INTERFACE).is_none());
         assert!(sys.interface(BRIDGE).unwrap().members.is_empty());
+
+        // The next pod with the address has the same Ethernet address, so
+        // what its neighbors know of the last one still holds.
+        sys.netns_create("infra3").unwrap();
+        net.attach(&sys, "00000000000000dd", "infra3", ip("10.200.3.2"))
+            .unwrap();
+        let next = sys.interface_in(Some("infra3"), POD_INTERFACE).unwrap();
+        assert_eq!(next.ether, b.ether);
+        assert_ne!(pod_ether(ip("10.200.3.2")), pod_ether(ip("10.200.3.3")));
     }
 
     #[test]

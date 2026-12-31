@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **A replaced task is reachable at once.** A pod's Ethernet address is now derived from its IP address. It was random, so when a new task took the address of the one it replaced, as a restart or a `stop-first` update usually does, the host and other pods went on sending to the old one until their neighbor entries expired: some 40 seconds in which the ingress answered 503 for a task that was running. Tasks already running keep their Ethernet address until they are next replaced, and that one replacement can still see the delay. FreeBSD announces an address as it assigns it, so its nodes do not need this.
+
 ## 0.4.3 (2026-12-27)
 
 Aligned with Legion 0.4.3 (same protocol 11; drop-in upgrade in any order).

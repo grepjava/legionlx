@@ -102,3 +102,61 @@ fn linux_bridge_veth_lb_and_policy_apply_cleanly() {
     let _ = sys.netns_delete(&ns_b);
     let _ = sys.interface_destroy(BRIDGE);
 }
+
+/// Whether `ip` answers one ping, from the host or from inside `netns`.
+fn answers(netns: Option<&str>, ip: Ipv4Addr) -> bool {
+    let ip = ip.to_string();
+    let mut args = netns.map_or(vec![], |n| vec!["ip", "netns", "exec", n]);
+    args.extend(["ping", "-c1", "-W1", &ip]);
+    std::process::Command::new(args[0])
+        .args(&args[1..])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// A pod given the address of one just gone is reached at once, by the host
+/// and by another pod that both spoke to the old one.
+#[test]
+#[ignore = "needs root or an isolated network namespace with CAP_NET_ADMIN"]
+fn a_reused_address_answers_at_once() {
+    let sys = Shell::new();
+    let net = PodNetwork::new("10.88.9.0/24".parse().unwrap())
+        .named("lnetreuse0", "lr")
+        .unwrap();
+    net.ensure_bridge(&sys).unwrap();
+    // A bridge takes its lowest member's Ethernet address unless given one,
+    // and the host forgets its neighbors when that changes: hold it still.
+    sys.interface_set_ether("lnetreuse0", "02:00:00:00:00:01")
+        .unwrap();
+
+    let pid = std::process::id();
+    let [peer, old, new] = ["p", "o", "n"].map(|n| format!("lnetreuse{pid}{n}"));
+    for ns in [&peer, &old, &new] {
+        sys.netns_create(ns).unwrap();
+    }
+    let ip = Ipv4Addr::new(10, 88, 9, 3);
+    net.attach(&sys, "00000000000000c1", &peer, Ipv4Addr::new(10, 88, 9, 2))
+        .unwrap();
+    net.attach(&sys, "00000000000000c2", &old, ip).unwrap();
+    let before = (0..5).any(|_| answers(None, ip)) && (0..5).any(|_| answers(Some(&peer), ip));
+
+    net.detach(&sys, "00000000000000c2").unwrap();
+    sys.netns_delete(&old).unwrap();
+    net.attach(&sys, "00000000000000c3", &new, ip).unwrap();
+    // Two tries, for the new link to come up; a stale entry outlasts many.
+    let host = (0..2).any(|_| answers(None, ip));
+    let pod = (0..2).any(|_| answers(Some(&peer), ip));
+
+    for id in ["00000000000000c1", "00000000000000c3"] {
+        net.detach(&sys, id).unwrap();
+    }
+    for ns in [&peer, &new] {
+        sys.netns_delete(ns).unwrap();
+    }
+    sys.interface_destroy("lnetreuse0").unwrap();
+    assert!(before, "the first pod answers");
+    assert!(host, "the host reaches the next pod");
+    assert!(pod, "another pod reaches the next pod");
+}
