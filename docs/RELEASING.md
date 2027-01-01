@@ -8,7 +8,7 @@ release rather than assume it. Replace `X.Y.Z` throughout.
 |---|---|---|
 | 1. Bump the version | required | manual |
 | 2. Test | required | CI on the push, and `cargo` on a Linux host, started by hand |
-| 3. Build the packages | required | `packaging/linux/release.sh`, `deb.sh` and `rpmbuild`, started by hand |
+| 3. Build the packages | required | `packaging/linux/release.sh`, `deb.sh`, `rpmbuild` and `makepkg`, started by hand |
 | 4. Tag | required | manual |
 | 5. Write the notes | required | manual |
 | 6. Publish | required | manual |
@@ -132,6 +132,27 @@ cp target/rpm/RPMS/*/legion-X.Y.Z-1.linux.*.rpm dist/
  sha256sum -c ./*.sha256)
 ```
 
+**The Arch package** is also made from the tarball, on Arch Linux or in its
+container. First set `pkgver` and `sha256sums` in `packaging/linux/arch/PKGBUILD`
+to this version and the tarball's SHA-256. The checksum exists only once the
+tarball is built from the commit to be tagged, so commit it to `main` after the
+tag, as `Arch: checksum for vX.Y.Z`. As root, from the clone:
+
+```sh
+mkdir -p target/arch && chmod 777 target/arch
+cp packaging/linux/arch/* dist/legion-X.Y.Z-linux-amd64.tar.xz target/arch/
+legion local run --rm -v "$PWD/target/arch:/w" docker.io/library/archlinux:base-devel sh -ec '
+    useradd -m b && cp -r /w /home/b/p && chown -R b /home/b/p && cd /home/b/p
+    runuser -u b -- makepkg --nodeps
+    pacman -Syu --noconfirm && pacman -U --noconfirm legion-*.pkg.tar.zst
+    legion --version && cp legion-*.pkg.tar.zst /w/'
+cp target/arch/legion-X.Y.Z-1-x86_64.pkg.tar.zst dist/
+(cd dist && sha256sum legion-X.Y.Z-1-x86_64.pkg.tar.zst > legion-X.Y.Z-1-x86_64.pkg.tar.zst.sha256)
+```
+
+`pacman` cannot load the kernel modules in a container and says so; the package
+is installed all the same.
+
 Compare each package with the last release's: only versions should differ, and
 what the release meant to change.
 
@@ -168,9 +189,9 @@ gh release create vX.Y.Z --repo grepjava/legionlx --verify-tag --latest \
 ```
 
 Give `--repo` every time: in a clone of this repository `gh` may take
-`grepjava/legion` for the default. `dist` must hold this release's six files
-and nothing else: the tarball, the `.deb` and the `.rpm`, each with its
-`.sha256`. Download them and check them again:
+`grepjava/legion` for the default. `dist` must hold this release's eight files
+and nothing else: the tarball, the `.deb`, the `.rpm` and the Arch package, each
+with its `.sha256`. Download them and check them again:
 
 ```sh
 gh release download vX.Y.Z --repo grepjava/legionlx --dir CHECK

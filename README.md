@@ -23,7 +23,7 @@ cargo build --release
 cargo test --workspace
 ```
 
-## Install (systemd, RPM, `.deb`, tarball)
+## Install (systemd, RPM, `.deb`, Arch, tarball)
 
 Full Linux installation, OpenZFS, firewall, and packaging instructions live in [docs/LINUX.md](docs/LINUX.md). Host configuration templates and package scripts live in [packaging/linux/](packaging/linux/):
 

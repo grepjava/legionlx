@@ -155,7 +155,7 @@ charts, a large community, or long proven production use.
 | Web UI | Built in (`--console-listen`): every kind of object, deploying, logs, shells, files, image details and scans, alerts, usage over 30 days, topology, replication, pools, long operations, checks before a drain or deletion, as the signed-in user; a Grafana dashboard for its metrics | No; Portainer and others, separately | The Kubernetes Dashboard, an add-on |
 | Metrics | Prometheus endpoint: cluster state (each task's state, node, image and start), ZFS space per node and Volume, and each container's CPU, memory and I/O; a Grafana dashboard | Engine metrics endpoint | metrics-server, kube-state-metrics, cAdvisor in kubelet |
 | Alerts sent | Built in: node down, pool degraded, replica stale and others, sent by `AlertReceiver`s by webhook, ntfy or SMTP | No | Prometheus Alertmanager (add-on) |
-| Packaging | `.deb`, `.rpm` and tarball for amd64 on GitHub, with a systemd unit | Distribution packages | Distribution packages, many installers |
+| Packaging | `.deb`, `.rpm`, Arch package and tarball for amd64 on GitHub, with a systemd unit | Distribution packages | Distribution packages, many installers |
 | Running containers by hand beside the cluster | Yes; Legion touches only its own containers, bridges and nftables tables | Yes | Not recommended |
 
 ## Not in Legion

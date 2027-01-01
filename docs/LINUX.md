@@ -182,7 +182,7 @@ Advertisement on failover.
   in `packaging/volume-plugins/` and are installed under
   `/usr/share/legion/volume-plugins/` by distro packages.
 
-## Packaging (tarball, RPM, `.deb`)
+## Packaging (tarball, RPM, `.deb`, Arch)
 
 Build a release tarball (`dist/legion-<version>-linux-<arch>.tar.xz`):
 
@@ -201,3 +201,18 @@ Build a `.deb` package on Debian/Ubuntu:
 ```sh
 packaging/linux/deb.sh
 ```
+
+On Arch Linux, install the package of a release:
+
+```sh
+sudo pacman -U legion-<version>-1-x86_64.pkg.tar.zst
+```
+
+or build it from the release's tarball, which `makepkg` downloads:
+
+```sh
+cd packaging/linux/arch && makepkg -si
+```
+
+Its settings are in `/etc/default/legion`. OpenZFS is not in Arch's official
+repositories; without it, run with `--no-zfs`.

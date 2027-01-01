@@ -1,0 +1,50 @@
+# Maintainer: Legion Maintainers <https://github.com/grepjava/legionlx>
+#
+# Arch Linux package of Legion, from the release tarball that
+# packaging/linux/release.sh makes. makepkg downloads the tarball from the
+# GitHub release, unless it lies beside this file.
+
+pkgname=legion
+pkgver=0.4.4
+pkgrel=1
+pkgdesc='Single-binary container orchestrator for Linux (crun, nftables, OpenZFS)'
+arch=('x86_64')
+url='https://github.com/grepjava/legionlx'
+license=('BSD-2-Clause')
+depends=('glibc' 'libgcc' 'crun' 'nftables' 'iproute2' 'wireguard-tools' 'conntrack-tools')
+optdepends=('zfs-utils: images, containers and volumes on OpenZFS (not in the official repositories)'
+            'nfs-utils: NFS volumes'
+            'open-iscsi: iSCSI volumes'
+            'targetcli-fb: serving iSCSI volumes'
+            'python: the example volume plugins'
+            'sshfs: the sshfs volume plugin'
+            'rclone: the rclone volume plugin')
+backup=('etc/default/legion')
+install=legion.install
+# Package the release's binaries as they are.
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/legion-$pkgver-linux-amd64.tar.xz")
+sha256sums=('2a9d9457aae3a5e58a153a4125f24cb9c52a222ba38435fe22e3cc7cb8ecece6')
+
+package() {
+    cd "legion-$pkgver-linux-amd64"
+
+    install -Dm755 bin/legion "$pkgdir/usr/bin/legion"
+    # Where Legion looks for them, though Arch has no /usr/libexec of its own.
+    install -Dm755 -t "$pkgdir/usr/libexec/legion/replication" libexec/legion/replication/*
+
+    install -d "$pkgdir/usr/lib/systemd/system"
+    sed 's|/usr/local/bin/legion|/usr/bin/legion|g' systemd/legion.service \
+        > "$pkgdir/usr/lib/systemd/system/legion.service"
+    chmod 644 "$pkgdir/usr/lib/systemd/system/legion.service"
+
+    install -Dm644 etc/legion.env.example "$pkgdir/etc/default/legion"
+    install -Dm644 sysctl.d/99-legion.conf "$pkgdir/usr/lib/sysctl.d/99-legion.conf"
+    install -Dm644 modules-load.d/legion.conf "$pkgdir/usr/lib/modules-load.d/legion.conf"
+    install -Dm644 -t "$pkgdir/usr/share/legion/grafana" grafana/*
+    install -Dm755 -t "$pkgdir/usr/share/legion/volume-plugins" volume-plugins/{hostpath,sshfs,rclone}
+    install -Dm644 volume-plugins/README.md "$pkgdir/usr/share/legion/volume-plugins/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/doc/legion" README.md docs/LINUX.md
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/legion/LICENSE"
+    install -d "$pkgdir/var/lib/legion"
+}

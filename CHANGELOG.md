@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **An Arch Linux package.** `packaging/linux/arch` has its `PKGBUILD`, and v0.4.4's release has the package built from it, `legion-0.4.4-1-x86_64.pkg.tar.zst`.
+
 ## 0.4.4 (2027-01-01)
 
 Aligned with Legion 0.4.4 (same protocol 11; drop-in upgrade in any order).
