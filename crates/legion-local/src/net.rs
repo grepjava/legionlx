@@ -8,6 +8,12 @@
 //! NAT (`table inet legion_local_nat`) and per-pod published ports
 //! (`table inet ll_<id>`) are managed atomically via Linux nftables.
 //!
+//! A published port answers on the host's loopback too, as Docker's does. The
+//! kernel routes nothing between 127.0.0.0/8 and another interface unless
+//! `route_localnet` is on, so [`attach`] turns it on for the bridge alone, and
+//! the NAT table gives such connections the bridge's address and drops
+//! whatever pods themselves send to or from 127.0.0.0/8.
+//!
 //! Addresses are the host's, whatever state directory a container's is in:
 //! each one taken is a file in [`LEASES`] naming the pod's network namespace,
 //! and an address whose netns is gone is free again.
@@ -139,6 +145,11 @@ impl fmt::Display for Port {
 }
 
 impl Port {
+    /// Whether it is published on the host's loopback, alone or with the rest.
+    fn on_loopback(&self) -> bool {
+        self.host_ip.is_none_or(|ip| ip.is_loopback())
+    }
+
     /// Whether both take the same host port.
     fn clashes(&self, other: &Port) -> bool {
         self.host == other.host
@@ -185,30 +196,37 @@ pub fn check_subnet() -> Result<(), Error> {
     Ok(())
 }
 
-/// Makes the bridge, turns on IPv4 forwarding, and loads the outbound NAT
+/// Makes the bridge, turns on IPv4 forwarding, and loads the bridge's
 /// nftables table (`table inet legion_local_nat`).
 pub fn ensure(sys: &dyn Sys) -> Result<(), Error> {
     network().ensure_bridge(sys)?;
     if sys.sysctl_get("net.ipv4.ip_forward").ok().as_deref() != Some("1") {
         sys.sysctl_set("net.ipv4.ip_forward", "1")?;
     }
-    match sys.default_interface()? {
-        Some(egress) => sys.nft_apply(&nat_rules(&egress))?,
-        // No way out to translate for; pods still reach the host.
-        None => sys.nft_delete_table(NFT_FAMILY, NAT_TABLE)?,
-    }
+    sys.nft_apply(&nat_rules(sys.default_interface()?.as_deref()))?;
     Ok(())
 }
 
-pub fn nat_rules(egress: &str) -> String {
+/// The bridge's rules. With no `egress` there is no way out to translate for;
+/// pods still reach the host, and it them.
+pub fn nat_rules(egress: Option<&str>) -> String {
     let subnet = subnet();
+    let outbound = egress.map_or(String::new(), |egress| {
+        format!("oifname \"{egress}\" ip saddr {subnet} ip daddr != {subnet} masquerade\n")
+    });
     format!(
         "add table {NFT_FAMILY} {NAT_TABLE}\n\
          flush table {NFT_FAMILY} {NAT_TABLE}\n\
          table {NFT_FAMILY} {NAT_TABLE} {{\n\
+             chain loopback {{\n\
+                 type filter hook prerouting priority raw; policy accept;\n\
+                 iifname \"{BRIDGE}\" ip daddr 127.0.0.0/8 drop\n\
+                 iifname \"{BRIDGE}\" ip saddr 127.0.0.0/8 drop\n\
+             }}\n\
              chain postrouting {{\n\
                  type nat hook postrouting priority srcnat; policy accept;\n\
-                 oifname \"{egress}\" ip saddr {subnet} ip daddr != {subnet} masquerade\n\
+                 oifname \"{BRIDGE}\" ip saddr 127.0.0.0/8 masquerade\n\
+                 {outbound}\
              }}\n\
          }}\n"
     )
@@ -296,8 +314,18 @@ pub fn host_interface(pod: &str) -> String {
 pub fn attach(sys: &dyn Sys, pod: &str, ip: Ipv4Addr, ports: &[Port]) -> Result<(), Error> {
     let net = network();
     net.attach(sys, pod, pod, ip)?;
+    let publish = || {
+        if ports.iter().any(Port::on_loopback) {
+            // `ensure` has loaded the rules that keep pods off the loopback.
+            let localnet = format!("net.ipv4.conf.{BRIDGE}.route_localnet");
+            if sys.sysctl_get(&localnet).ok().as_deref() != Some("1") {
+                sys.sysctl_set(&localnet, "1")?;
+            }
+        }
+        sys.nft_apply(&rdr_rules(pod, ip, ports))
+    };
     if !ports.is_empty()
-        && let Err(e) = sys.nft_apply(&rdr_rules(pod, ip, ports))
+        && let Err(e) = publish()
     {
         let _ = net.detach(sys, pod);
         return Err(e.into());
@@ -553,6 +581,35 @@ mod tests {
         held.record(Ipv4Addr::new(10, 77, 0, 2), "new", &[])
             .unwrap();
         held.same_network(&sys).unwrap();
+    }
+
+    #[test]
+    fn a_port_on_the_loopback_is_reached_and_pods_stay_off_it() {
+        const LOCALNET: &str = "net.ipv4.conf.legionlocal0.route_localnet";
+        let sys = FakeSys::new();
+        // Without a default route too.
+        ensure(&sys).unwrap();
+        let nat = sys.nft_table(NFT_FAMILY, NAT_TABLE).unwrap();
+        for rule in [
+            "iifname \"legionlocal0\" ip daddr 127.0.0.0/8 drop",
+            "iifname \"legionlocal0\" ip saddr 127.0.0.0/8 drop",
+            "oifname \"legionlocal0\" ip saddr 127.0.0.0/8 masquerade",
+        ] {
+            assert!(nat.contains(rule), "{rule}: {nat}");
+        }
+
+        // Only a port that is on the loopback needs it routed.
+        let ip = Ipv4Addr::new(10, 77, 0, 2);
+        sys.netns_create("lan").unwrap();
+        let lan = ["192.0.2.1:8080:80".parse().unwrap()];
+        attach(&sys, "lan", ip, &lan).unwrap();
+        assert_ne!(sys.sysctl(LOCALNET).as_deref(), Some("1"));
+        for (pod, port) in [("one", "127.0.0.1:8080:80"), ("all", "8080:80")] {
+            sys.sysctl_set(LOCALNET, "0").unwrap();
+            sys.netns_create(pod).unwrap();
+            attach(&sys, pod, ip, &[port.parse().unwrap()]).unwrap();
+            assert_eq!(sys.sysctl(LOCALNET).as_deref(), Some("1"), "{port}");
+        }
     }
 
     #[test]
