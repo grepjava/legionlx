@@ -9,6 +9,8 @@ New work goes under **Unreleased** as it lands on `main`.
 
 ## Unreleased
 
+- **Ports published by `legion local run -p` answer on 127.0.0.1.** Before, the host reached them only by its other addresses, and `-p 127.0.0.1:HOST:CONTAINER` could not be reached at all: the kernel does not route 127.0.0.0/8 to another interface. Legion now turns `route_localnet` on for `legionlocal0` alone, once a port is published on the loopback, gives those connections the bridge's address, and drops what containers send to or from 127.0.0.0/8, so the host's loopback services stay out of their reach.
+- **Guides for Linux.** `docs/IMAGES.md` and `docs/COMPARISON.md` are rewritten; both still described FreeBSD.
 - **A replaced task is reachable at once.** A pod's Ethernet address is now derived from its IP address. It was random, so when a new task took the address of the one it replaced, as a restart or a `stop-first` update usually does, the host and other pods went on sending to the old one until their neighbor entries expired: some 40 seconds in which the ingress answered 503 for a task that was running. Tasks already running keep their Ethernet address until they are next replaced, and that one replacement can still see the delay. FreeBSD announces an address as it assigns it, so its nodes do not need this.
 
 ## 0.4.3 (2026-12-27)

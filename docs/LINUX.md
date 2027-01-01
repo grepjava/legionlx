@@ -158,9 +158,12 @@ OpenZFS dataset required).
 
 ## Networking and firewall coexistence
 
-Legion manages its own dedicated nftables table (`table inet legion`) for pod
-outbound NAT, Service VIP / published port DNAT, and per-pod NetworkPolicy
-sets. Existing host tables (firewalld, ufw, custom nftables rules) are left
+Legion manages nftables tables of its own: `inet legion_svc` for pod outbound
+NAT and Service VIP / published port DNAT, `inet legion_policy` for per-pod
+NetworkPolicy, and `bridge legion_antispoof`. `legion local` adds
+`inet legion_local_nat` and one `inet ll_<id>` for each container that
+publishes ports ([IMAGES.md](IMAGES.md#publishing-ports-from-legion-local-run)).
+Existing host tables (firewalld, ufw, custom nftables rules) are left
 untouched.
 
 For `--vip`, the Raft leader adds the floating `/32` (or `/128`) address on

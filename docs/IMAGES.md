@@ -1,106 +1,65 @@
 # Images for Legion
 
 Legion runs containers from OCI images, the same format Docker and
-Kubernetes use. You build images with `legion build` (part of `legion
-local`, which was the separate tool jailer), or with the usual tools,
+Kubernetes use. You build images with `legion build` or the usual tools,
 push them to a registry or copy them to the nodes, and Legion pulls or
-loads them. This guide covers where to get FreeBSD
-images, how to build your own, how to get them onto a cluster, and what
-to expect from Linux images.
+loads them. This guide covers how to
+build your own images and how to get them onto a cluster.
 
 ## What Legion runs
 
-- **FreeBSD images** run natively: each container is a jail whose root
-  file system is the image (DESIGN.md §6.1).
-- **Linux images** run on nodes started with `legion daemon --linux`,
-  through FreeBSD's Linux compatibility layer. That is not a Linux kernel;
-  see [Linux images](#linux-images) below.
+Legion for Linux runs Linux images, each container under `crun` with the
+image as its root file system. When an image is published for several systems,
+Legion takes the `linux/<arch>` entry for the node's architecture. Images for
+any other system are refused.
 
-When an image is published for several systems, Legion takes the
-`freebsd/<arch>` entry first, then `linux/<arch>` on a node started with
-`--linux`. Images for any other system are refused.
+Most images from Docker Hub run unchanged. Containers get a seccomp filter, no
+new privileges and a reduced set of capabilities, so images that run
+containers or sandboxes of their own (Docker-in-Docker, some browsers) may not
+work.
 
-## Base images
+### Example base and recipes
 
-FreeBSD publishes official base images on Docker Hub. The ones Legion's
-own tests use:
-
-| Image | What is in it | Use it for |
-|---|---|---|
-| `docker.io/freebsd/freebsd-runtime:15.1` | A minimal userland: shared libraries, `sh` and basic tools | Small images for programs you copy in |
-| `docker.io/freebsd/freebsd-notoolchain:15.1` | The base system without compilers, with `pkg` | Installing packages with `pkg install` |
-
-Match the base image's release to the nodes' FreeBSD release or an older
-one: a jail shares the host's kernel, and programs built for a newer
-release may not run on an older kernel.
-
-### Legion's native base and recipes
-
-`examples/base` builds Legion's own base: FreeBSD's runtime image with
-`pkg` added, 35 MiB on disk against the notoolchain image's 73. Recipes
-build on it, each installing one stack from FreeBSD's packages:
-
-| Recipe | Image | What it runs |
-|---|---|---|
-| `examples/postgres` | `examples/postgres:17` | PostgreSQL 17, its data on a Volume, its password from a Secret |
-| `examples/redis` | `examples/redis:1` | Redis, its data on a Volume |
-| `examples/static-site` | `examples/nginx:1` | nginx serving a page from Configs |
-| `examples/node` | `examples/node:24` | Node.js 24, for an app built FROM it |
-| `examples/python` | `examples/python:3` | Python 3, for an app built FROM it |
-
-Build the base first, then a recipe; each takes `--build-arg
-BASE=<ref>` for a base pushed to a registry:
+`examples/base` builds a small Debian base with CA certificates and `curl`.
+The recipes under [examples](../examples/README.md) run PostgreSQL, MySQL,
+MariaDB, Redis, nginx, Node.js and Python, each with a compose file for
+`legion stack deploy`; they are templates in the console too (Templates, then
+Use). Build the base first, then the recipes that use it:
 
 ```sh
-legion build -t examples/base:15.1 examples/base
-legion build -t examples/postgres:17 examples/postgres
+legion build -t examples/base:latest examples/base
+legion build -t examples/nginx:1 examples/static-site
 ```
 
-Every recipe is also a template in the console (Templates, then Use),
-and a compose file for `legion stack deploy`. To patch them all, rebuild
-the base (it takes FreeBSD's newest runtime image), then the recipes:
-`pkg install` in each fetches the packages' newest versions.
+## Building an image
 
-A Service running a Linux image says so: `status.linuxImages` names each
-one with the recipe that runs the same from FreeBSD's packages, `legion
-list services` marks it `(Linux; native: <recipe>)`, and the console's
-Service page links to the recipe's template.
-
-## Building a FreeBSD image
-
-Build with `legion build`, on a FreeBSD machine with Legion installed.
-It needs nothing but the base system: no buildah, Podman or Docker.
-Building does not need a running Legion node, and is best done on a
-build machine or in CI rather than on a node. The rest of the local
-tools are under `legion local` (`legion local build` is the same as
-`legion build`); `legion build vm` builds a VM image.
+Build with `legion build`, on a Linux machine with Legion installed. It uses
+`crun`, and needs no Docker, buildah or Podman. Building does not need a
+running Legion node, and is best done on a build machine or in CI rather than
+on a node. The rest of the local tools are under `legion local` (`legion local
+build` is the same as `legion build`).
 
 A Containerfile is written as for Docker (`legion local init` writes one for a
-Rust, Go, Node, Python or C project, or one that installs packages).
-This one, from Legion's stateful-service test
-(`crates/legion/tests/stateful/Containerfile`), installs PostgreSQL and
-removes what the server does not need at run time:
+Rust, Go, Node, Python or C project, or one that installs packages):
 
 ```dockerfile
-FROM docker.io/freebsd/freebsd-notoolchain:15.1
-RUN env ASSUME_ALWAYS_YES=yes pkg bootstrap -f >/dev/null \
- && env ASSUME_ALWAYS_YES=yes pkg install -y postgresql17-server >/dev/null \
- && pkg delete -fy llvm19 python312 perl5 >/dev/null \
- && rm -f /usr/local/lib/postgresql/llvmjit* \
- && pkg clean -ay >/dev/null && rm -rf /var/db/pkg/repos /var/cache/pkg/*
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-15 \
+ && rm -rf /var/lib/apt/lists/*
 USER postgres
 ```
 
-Build it and try it, as root, since `RUN` steps and test runs are jails:
+Build it and try it, as root, since `RUN` steps and test runs are containers:
 
 ```sh
-doas legion build --strict -t pg:17 .
-doas legion local run pg:17         # in a jail set up as Legion sets one up
+sudo legion build --strict -t pg:15 .
+sudo legion local run --rm pg:15 /usr/lib/postgresql/15/bin/postgres --version
 ```
 
 The build checks the image against what Legion runs: that the `USER` is in
 the image's `/etc/passwd`, that the entrypoint exists and is executable,
-and that the stop signal is one Legion knows. It warns about `pkg`
+and that the stop signal is one Legion knows. It warns about package
 caches left in the image and Containerfile settings Legion ignores.
 `--strict` fails the build when a check fails; `legion local check` runs the
 checks alone, on a Containerfile or an image. A rebuild reuses the `RUN`
@@ -108,45 +67,44 @@ steps whose inputs did not change.
 
 `legion local` keeps its images and containers apart from a node's: in
 `/var/lib/legion-local` as root (`~/.local/share/legion-local` otherwise)
-and, with ZFS, under `zroot/legion-local` (`--state-dir`, `--zfs-root`
-and `--no-zfs`, or `LEGION_LOCAL_STATE_DIR`, `LEGION_LOCAL_ZFS_ROOT` and
-`LEGION_LOCAL_NO_ZFS`, choose otherwise). `--vnet` puts a container on
-its own bridge, `legionlocal0` on 10.77.0.0/16 (`--pod-subnet`), and `-p`
-publishes its ports through pf, which needs `/etc/pf.conf` to call its
-anchors:
+and, on a host with a ZFS pool named `zroot`, under `zroot/legion-local`
+(`--state-dir`, `--zfs-root` and `--no-zfs`, or `LEGION_LOCAL_STATE_DIR`,
+`LEGION_LOCAL_ZFS_ROOT` and `LEGION_LOCAL_NO_ZFS`, choose otherwise).
 
-```
-nat-anchor "legion-local/*"
-rdr-anchor "legion-local/*"
-anchor "legion-local/*"
+### Publishing ports from `legion local run`
+
+A container is on the host's network unless told otherwise. `--vnet` puts it
+on a bridge of its own, `legionlocal0` on 10.77.0.0/16 (`--pod-subnet`), and
+`-p` publishes its ports, which implies `--vnet`:
+
+```sh
+sudo legion local run -d -p 8080:80 nginx:alpine             # on every address of the host
+sudo legion local run -d -p 127.0.0.1:8081:80 nginx:alpine   # only from the host itself
+curl http://127.0.0.1:8080/
 ```
 
-A host that ran jailer, which `legion local` was before it was merged
-into Legion, has its state moved from `/var/db/jailer` (or
-`~/.local/share/jailer`) and `zroot/jailer` on first use, when no
-`--state-dir` or `--zfs-root` is given. While jailer's state still holds
-containers it is left alone: remove them with jailer (its repository is
-archived, and has no releases after the merge), or keep using it with
-`--state-dir`.
+A port with no address given answers on the host's IPv4 addresses, 127.0.0.1
+included. Legion uses nftables tables of its own for this and needs nothing
+added to the host's firewall configuration, though a host firewall that drops
+forwarded traffic also drops connections to published ports from other
+machines. For a port on the loopback, Legion sets `route_localnet` on
+`legionlocal0` alone and drops what containers send to or from 127.0.0.0/8
+there, so the host's own loopback services stay out of their reach. Such
+connections reach the container from the bridge's address, 10.77.0.1.
 
 ### With buildah or Podman
 
-They build the same Containerfiles (`pkg install buildah` or
-`pkg install podman`), without Legion's checks:
+They build the same Containerfiles, without Legion's checks:
 
 ```sh
-podman build --network host -t registry.example/shop/pg:17 .
+podman build -t registry.example/shop/pg:15 .
 ```
-
-`--network host` gives the `RUN` steps the host's network, which `pkg`
-needs to fetch packages.
 
 Some tips:
 
 - **Keep images small.** Remove what the program does not need at run
-  time (compilers, scripting languages pulled in as build dependencies,
-  `pkg`'s caches), in the same `RUN` step that added it, as above.
-  Smaller images pull faster to every node.
+  time (compilers, build dependencies, package caches), in the same `RUN`
+  step that added it, as above. Smaller images pull faster to every node.
 - **Set a user.** `USER` works as in Docker. Legion reads the user and
   its groups from the image's `/etc/passwd` and `/etc/group`.
 - **`CMD` and `ENTRYPOINT`** work as in Docker. A Legion pod's `command`
@@ -175,8 +133,8 @@ Docker Hub, GitHub's or GitLab's container registry, Harbor, a cloud
 provider's registry, or one you run yourself.
 
 ```sh
-doas legion local login -u ci -p "$TOKEN" registry.example
-doas legion local push pg:17 registry.example/shop/pg:17
+sudo legion local login -u ci -p "$TOKEN" registry.example
+sudo legion local push pg:15 registry.example/shop/pg:15
 ```
 
 (Or `podman push`, for an image Podman built.)
@@ -187,7 +145,7 @@ Then name it in a pod. Each node pulls it the first time it needs it:
 pod:
   containers:
     - name: db
-      image: registry.example/shop/pg:17
+      image: registry.example/shop/pg:15
 ```
 
 An image name without a registry means Docker Hub, as in Docker
@@ -239,7 +197,7 @@ pod:
   imagePullSecrets: [registry-login]
   containers:
     - name: db
-      image: registry.example/shop/pg:17
+      image: registry.example/shop/pg:15
 ```
 
 `auth` (base64 of `user:password`) works in place of `username` and
@@ -254,8 +212,11 @@ HTTP has to be named on every node, managers included, as the managers
 resolve tags and the nodes pull:
 
 ```sh
-sysrc legion_args+=" --insecure-registry registry.lan:5000"
+# /etc/default/legion (Debian, Ubuntu) or /etc/sysconfig/legion (Fedora, RHEL)
+LEGION_OPTS="... --insecure-registry registry.lan:5000"
 ```
+
+Then restart the daemon (`sudo systemctl restart legion`).
 
 The flag repeats, one registry each, named as image references name them
 (`host[:port]`). Anyone on the network path can read and change what is
@@ -268,11 +229,11 @@ Save the image as an OCI archive and load it on each node that may run
 it, as root:
 
 ```sh
-doas legion local export localhost/pg:17 pg.tar    # on the build machine
-legion image load pg.tar --zfs-root zroot/legion   # on a node: the daemon's --zfs-root
+sudo legion local export localhost/pg:15 pg.tar    # on the build machine
+sudo legion image load pg.tar --zfs-root tank/legion   # on a node: the daemon's --zfs-root
 ```
 
-(Or `podman save --format oci-archive -o pg.tar localhost/pg:17`.)
+(Or `podman save --format oci-archive -o pg.tar localhost/pg:15`.)
 
 Name such images `localhost/...`, or give their containers
 `pullPolicy: never`: Legion never tries to pull those, so a node without the
@@ -293,35 +254,6 @@ placement:
 `legion node label n1 images=local` sets that label. `legion image load`
 works beside a running daemon, and `--name` loads the image under
 another name than the archive gives.
-
-## Linux images
-
-A node started with `legion daemon --linux` also runs Linux images, such
-as `alpine` and `debian` from Docker Hub, through FreeBSD's Linux
-compatibility layer (linux(4)). Both musl and glibc programs run; Legion
-gives such containers `/proc`, `/sys`, `/dev/fd` and `/dev/shm` as Linux
-programs expect them.
-
-In a cluster where only some nodes run Linux images, ask for them:
-
-```yaml
-placement:
-  constraints: ["node.platform.linux == true"]
-```
-
-Many Linux images run unchanged. These do not:
-
-- **Images that need Linux kernel features FreeBSD's layer does not
-  provide:** namespaces, cgroups, seccomp, io_uring, eBPF. Images that
-  run containers or sandboxes of their own (Docker-in-Docker, some
-  browsers, some build tools) are among them.
-- **Programs that read Linux-only files under `/proc` or `/sys`**, for
-  example some monitoring agents, may fail or report wrong values.
-
-If a program is in FreeBSD's ports, a FreeBSD image is the better choice:
-it runs natively, without the compatibility layer. For PostgreSQL, Redis,
-nginx, Node.js and Python, the recipes above are ready-made; a Service
-running one of those as a Linux image is pointed to its recipe.
 
 ## Removing images
 
