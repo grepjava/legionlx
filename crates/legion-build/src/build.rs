@@ -112,7 +112,7 @@ struct BuiltStage {
 pub fn check_stored(store: &Store, image: &Image) -> Result<CheckReport, Error> {
     let tmp = tempfile::Builder::new()
         .prefix("check-root")
-        .tempdir_in(store.dir().join("tmp"))?;
+        .tempdir_in(store.tmp_dir())?;
     if let Err(e) = store.prepare_rootfs(image, tmp.path(), None) {
         let _ = store.cleanup_rootfs(tmp.path(), None);
         return Err(Error::Build(format!(
@@ -176,7 +176,7 @@ pub async fn build(
     let ignore = IgnoreMatcher::from_context_dir(&opts.context_dir)?;
     let build_tmp = tempfile::Builder::new()
         .prefix("build")
-        .tempdir_in(store.dir().join("tmp"))?;
+        .tempdir_in(store.tmp_dir())?;
 
     // Docker's automatic platform args, known to `FROM` and to an `ARG`
     // without a default. Legion builds for this host's platform only.
@@ -2872,7 +2872,7 @@ async fn build_with_buildah(
     let tag_ref = Reference::parse_local_tag(&opts.tag)?.to_string();
     let tmp = tempfile::Builder::new()
         .prefix("buildah-export")
-        .tempdir_in(store.dir().join("tmp"))?;
+        .tempdir_in(store.tmp_dir())?;
     let mut cmd = tokio::process::Command::new("buildah");
     cmd.args(["bud", "--network", "host", "-f"])
         .arg(cf_path)

@@ -342,6 +342,13 @@ impl Store {
         &self.mode
     }
 
+    /// Where to work on files beside the store: gone when it closes. What is
+    /// put in `<dir>/tmp` itself is taken for leftovers, and removed, by the
+    /// next process that opens the store.
+    pub fn tmp_dir(&self) -> &Path {
+        &self.tmp.dir
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }

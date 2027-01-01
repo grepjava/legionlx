@@ -784,7 +784,7 @@ fn image_sbom(
 ) -> Result<serde_json::Value> {
     let tmp = tempfile::Builder::new()
         .prefix("sbom")
-        .tempdir_in(store.dir().join("tmp"))?;
+        .tempdir_in(store.tmp_dir())?;
     let root = tmp.path().join("root");
     store.prepare_rootfs(image, &root, None)?;
     let listed = legion_build::attest::packages(&root);

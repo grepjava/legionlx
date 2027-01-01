@@ -637,6 +637,7 @@ fn another_store_on_the_directory_leaves_its_work_alone() {
     };
     let own = own.clone();
     std::fs::write(own.join("pulling"), "half").unwrap();
+    assert_eq!(daemon.tmp_dir(), own, "where builds work too");
     // What a killed store left: an area of its own, and older versions'
     // work in tmp itself.
     let dead = tmp.join("s1-dead");
